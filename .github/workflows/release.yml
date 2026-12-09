@@ -23,8 +23,11 @@ jobs:
     outputs:
       release: ${{ steps.plan.outputs.release }}
       tag: ${{ steps.plan.outputs.tag }}
+      prior_android: ${{ steps.plan.outputs.prior_android }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -33,11 +36,21 @@ jobs:
           release=false
           if [ "$GITHUB_REF" = "refs/tags/$tag" ]; then release=true
           elif [ "$GITHUB_REF" = refs/heads/main ] && ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then release=true; fi
+          # Windows-only updates keep the exact signed APK already served to mobile clients.
+          prior_android=""
+          if [ "$release" = true ]; then
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name || true)
+            if [[ "$previous" == v[0-9]* && "$previous" != "$tag" ]] && git rev-parse --verify "refs/tags/$previous^{commit}" >/dev/null 2>&1 && git diff --quiet "refs/tags/$previous" HEAD -- android; then
+              prior_android="$previous"
+            fi
+          fi
+          echo "prior_android=$prior_android" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Release $tag: $release"
 
   android:
+    if: needs.plan.outputs.prior_android == ''
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -171,7 +184,9 @@ jobs:
       windows_run_id: ${{ github.run_id }}
 
   release:
-    if: needs.plan.outputs.release == 'true'
+    if: >-
+      always() && needs.plan.outputs.release == 'true' && needs.windows.result == 'success' && needs.wfp.result == 'success' &&
+      (needs.android.result == 'success' || (needs.android.result == 'skipped' && needs.plan.outputs.prior_android != ''))
     needs: [plan, android, windows, wfp]
     runs-on: ubuntu-24.04
     permissions:
@@ -183,9 +198,19 @@ jobs:
           name: windows
           path: assets
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.prior_android == ''
         with:
           name: android
           path: assets
+      - name: Keep the current Android release
+        if: needs.plan.outputs.prior_android != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR: ${{ needs.plan.outputs.prior_android }}
+        run: |
+          gh release download "$PRIOR" --repo "$GITHUB_REPOSITORY" -D assets -p Bebekon-Android.apk -p ANDROID-SHA256SUMS.txt
+          cd assets
+          sha256sum --check ANDROID-SHA256SUMS.txt
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
