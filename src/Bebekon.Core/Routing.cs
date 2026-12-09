@@ -205,7 +205,16 @@ public static class ConfigGenerator
         var inbounds = new JsonArray { new JsonObject { ["type"] = "mixed", ["tag"] = "vpn-probe", ["listen"] = "127.0.0.1", ["listen_port"] = spec.ProbePort, ["users"] = new JsonArray { new JsonObject { ["username"] = "bebekon", ["password"] = spec.ProbePassword } } } };
         if (!probeOnly)
         {
-            if (spec.Settings.TunnelMode == TunnelMode.Tun) inbounds.Add(new JsonObject { ["type"] = "tun", ["tag"] = "tun-in", ["interface_name"] = "Bebekon", ["address"] = Strings(spec.UplinkIPv6 ? ["172.29.255.1/30", "fd84:be:be::1/126"] : ["172.29.255.1/30"]), ["mtu"] = spec.Settings.Mtu, ["auto_route"] = true, ["strict_route"] = spec.Settings.DnsProtection && !spec.Settings.CompatibilityMode, ["dns_mode"] = netBirdRouting is null ? "hijack" : "native", ["stack"] = spec.Settings.CompatibilityMode ? "gvisor" : "mixed" });
+            if (spec.Settings.TunnelMode == TunnelMode.Tun)
+            {
+                var tun = new JsonObject { ["type"] = "tun", ["tag"] = "tun-in", ["interface_name"] = "Bebekon", ["address"] = Strings(spec.UplinkIPv6 ? ["172.29.255.1/30", "fd84:be:be::1/126"] : ["172.29.255.1/30"]), ["mtu"] = spec.Settings.Mtu, ["auto_route"] = true, ["strict_route"] = spec.Settings.DnsProtection && !spec.Settings.CompatibilityMode, ["dns_mode"] = netBirdRouting is null ? "hijack" : "native", ["stack"] = spec.Settings.CompatibilityMode ? "gvisor" : "mixed" };
+                // Cover the same addresses without emitting a Windows default-route change.
+                if (OperatingSystem.IsWindows())
+                    tun["route_address"] = Strings(spec.UplinkIPv6
+                        ? ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
+                        : ["0.0.0.0/1", "128.0.0.0/1"]);
+                inbounds.Add(tun);
+            }
             else inbounds.Add(new JsonObject { ["type"] = "mixed", ["tag"] = "proxy-in", ["listen"] = "127.0.0.1", ["listen_port"] = 17890 });
         }
         var routes = new JsonArray {

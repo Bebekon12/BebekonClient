@@ -9,6 +9,92 @@ namespace Bebekon.Tests;
 
 public class NetBirdRoutingTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WindowsTunCoversEveryEnabledFamilyWithoutDefaultRouteEvents(bool ipv6)
+    {
+        var spec = CoreTests.Spec(new Profile()) with { UplinkIPv6 = ipv6 };
+        var config = JsonNode.Parse(ConfigGenerator.Generate(spec))!;
+        var prefixes = config["inbounds"]!.AsArray().Single(n => (string?)n?["type"] == "tun")!["route_address"]!;
+        Assert.Equal(ipv6 ? new[] { "0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1" }
+                          : new[] { "0.0.0.0/1", "128.0.0.0/1" }, prefixes.Deserialize<string[]>());
+    }
+
+    [Fact]
+    public void ReconnectingPeerDoesNotReapplyTheInstalledPolicy()
+    {
+        var spec = CoreTests.Spec(new Profile { DefaultRoute = RouteTarget.NetBird });
+        var adapter = new NetBirdRouting("wt0", 8, 9, "100.64.0.1", []);
+        var installed = NetBirdRouting.PolicyKey(spec, "100.64.0.5", ["signal.example","management.example"], adapter);
+        var recovered = NetBirdRouting.PolicyKey(spec, "100.64.0.5", ["management.example","signal.example"], adapter);
+        var down = NetBirdRouting.PolicyKey(spec, null, [], null);
+        var changes = new NetBirdPolicyChange();
+        Assert.False(changes.ShouldApply(installed, down));
+        Assert.False(changes.ShouldApply(installed, recovered));
+        Assert.False(changes.ShouldApply(installed, down));
+        changes.Reset(); // unreadable status between samples
+        Assert.False(changes.ShouldApply(installed, down));
+        Assert.True(changes.ShouldApply(installed, down));
+        Assert.False(changes.ShouldApply(installed, down));
+        Assert.False(changes.ShouldApply(down, recovered));
+        Assert.True(changes.ShouldApply(down, recovered));
+        Assert.NotEqual(installed, NetBirdRouting.PolicyKey(spec, "100.64.0.5", [],
+            adapter with { DefaultResolver = "100.64.0.2" }));
+    }
+    [Fact]
+    public async Task PrivateTcpRuleStopsDeliveringToReachableEndpointWhenPeerIsLost()
+    {
+        var index = WindowsRoutes.BestInterfaceIndex(IPAddress.Loopback);
+        var adapter = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+            .Single(n => n.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback &&
+                         n.GetIPProperties().GetIPv4Properties()?.Index == index);
+        var routing = new NetBirdRouting(adapter.Name, index, null, null, []);
+        var spec = CoreTests.Spec(new Profile { DefaultRoute = RouteTarget.Direct, Rules = [
+            new() { Name = "Private", Kind = RuleKind.Network, Values = ["127.0.0.1/32"],
+                Destination = RouteTarget.NetBird, UnavailableRoute = RouteTarget.Block }
+        ]});
+        spec.Settings.EnabledIntegrations = ["netbird"];
+        using var target = new TcpListener(IPAddress.Loopback, 0);
+        target.Start();
+        var root = Directory.CreateTempSubdirectory("bebekon-netbird-");
+        try
+        {
+            foreach (var binding in new NetBirdRouting?[] { routing, null, routing })
+            {
+                var config = JsonNode.Parse(ConfigGenerator.Generate(spec with { NetBird = binding }))!;
+                // Use a local ingress to run the production routing rules without changing host routes.
+                var port = LatencyService.FreePort();
+                config["inbounds"] = new JsonArray(new JsonObject {
+                    ["type"] = "direct", ["tag"] = "fixture-in", ["listen"] = "127.0.0.1", ["listen_port"] = port,
+                    ["override_address"] = "127.0.0.1", ["override_port"] = ((IPEndPoint)target.LocalEndpoint).Port
+                });
+                var path = Path.Combine(root.FullName, "config.json");
+                await File.WriteAllTextAsync(path, config.ToJsonString());
+                using var core = new CoreProcess(Path.Combine(AppContext.BaseDirectory, "core", "sing-box.exe"), new(root.FullName, "core"));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await core.StartAsync(path, timeout.Token);
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, port, timeout.Token);
+                await client.GetStream().WriteAsync(new byte[] { 42 }, timeout.Token);
+                var buffer = new byte[1];
+                if (binding is null)
+                {
+                    try { Assert.Equal(0, await client.GetStream().ReadAsync(buffer, timeout.Token)); }
+                    catch (IOException e) when (e.InnerException is SocketException) { }
+                    Assert.False(target.Pending());
+                }
+                else
+                {
+                    using var received = await target.AcceptTcpClientAsync(timeout.Token);
+                    await received.GetStream().ReadExactlyAsync(buffer, timeout.Token);
+                    Assert.Equal(42, buffer[0]);
+                }
+            }
+        }
+        finally { root.Delete(true); }
+    }
+
     [Fact]
     public void BoundDnsProbeRejectsAnUnrelatedOrTruncatedReply()
     {

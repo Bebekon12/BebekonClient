@@ -750,51 +750,36 @@ public sealed partial class MainViewModel : Observable, IDisposable
     private async Task MonitorNetBirdAsync()
     {
         ConnectSpec? observed = null;
-        string? previousStamp = null, candidateStamp = null;
+        var changes = new NetBirdPolicyChange();
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
             while (await timer.WaitForNextTickAsync(lifetime.Token))
             {
-                if (!NetBirdEnabled) continue;
+                if (!NetBirdEnabled) { changes.Reset(); continue; }
                 var active = spec;
                 var affectsPolicy = Connected && active is not null &&
                     (active.Settings.TunnelMode == TunnelMode.Tun || active.Profile.UsesNetBird);
                 if (!affectsPolicy && PageName is not ("Home" or "Connections")) continue;
                 var actual = await NetBirdClient.GetStatusAsync(lifetime.Token);
-                if (!NetBirdEnabled) continue;
+                if (!NetBirdEnabled) { changes.Reset(); continue; }
                 ShowNetBird(actual);
                 if (!affectsPolicy || !ReferenceEquals(active, spec) || !Connected ||
-                    actual.State is "Unavailable" or "Unknown") continue;
-                if (active!.NetBirdPeer != actual.PeerAddress ||
-                    !(active.NetBirdControlHosts ?? []).SequenceEqual(actual.ControlHosts, StringComparer.OrdinalIgnoreCase))
-                {
-                    QueueApply();
-                    continue;
-                }
+                    actual.State is "Unavailable" or "Unknown") { changes.Reset(); continue; }
                 NetBirdRouting? routing;
                 try { routing = await NetBirdRouting.DiscoverAsync(actual.PeerAddress, lifetime.Token); }
-                catch (NetworkInformationException) { continue; }
-                if (!ReferenceEquals(active, spec) || !Connected) continue;
-                var stamp = NetBirdStamp(active, actual, routing);
-                if (!ReferenceEquals(observed, active)) { observed = active; previousStamp = stamp; candidateStamp = null; continue; }
-                if (stamp == previousStamp) { candidateStamp = null; continue; }
-                // NetBird briefly drops routes and resolvers while a peer reconnects. Restart the
-                // tunnel only for a change that is still there on the next check.
-                if (candidateStamp != stamp) { candidateStamp = stamp; continue; }
-                candidateStamp = null; previousStamp = stamp;
+                catch (NetworkInformationException) { changes.Reset(); continue; }
+                if (!ReferenceEquals(active, spec) || !Connected || !NetBirdEnabled) { changes.Reset(); continue; }
+                if (!ReferenceEquals(observed, active)) { changes.Reset(); observed = active; }
+                var stamp = NetBirdRouting.PolicyKey(active!, actual.PeerAddress, actual.ControlHosts, routing);
+                if (!changes.ShouldApply(appliedNetBirdPolicy, stamp)) continue;
                 log.Write("NetBird routing changed; applying.");
                 QueueApply();
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     }
-    /// <summary>Only what the generated config and WFP policy depend on: a profile without NetBird rules uses just the interface (DNS mode and transport exceptions).</summary>
-    internal static string NetBirdStamp(ConnectSpec active, NetBirdStatus actual, NetBirdRouting? routing) => active.Profile.UsesNetBird
-        ? string.Join('\n', routing?.InterfaceName, routing?.IPv4Index, routing?.IPv6Index, routing?.DefaultResolver,
-            string.Join(',', actual.Networks.Order(StringComparer.Ordinal)),
-            string.Join(',', (routing?.Zones ?? []).Select(zone => $"{zone.Domain}|{zone.IncludesSubdomains}|{zone.Resolver}").Order(StringComparer.Ordinal)))
-        : routing is null ? "" : routing.InterfaceName;
+    private string? appliedNetBirdPolicy;
     private async Task UpdateIpAsync(ConnectSpec current, int generation, CancellationToken token)
     {
         try { var value = await LatencyService.VpnIpAsync(current, token); if (generation == monitorId && Connected) VpnIp = value; } catch { }
@@ -925,7 +910,7 @@ public sealed partial class MainViewModel : Observable, IDisposable
     private bool Monitoring => Connected || Blocking;
     private ProtectionStatus? protection;
     public ProtectionStatus? Protection { get => protection; private set { if (Set(ref protection, value)) { Notify(nameof(StatusDetail)); Notify(nameof(ProtectionSummary)); Notify(nameof(DestinationDetails)); Notify(nameof(DestinationToggle)); CommandManager.InvalidateRequerySuggested(); } } }
-    private void ApplyStatus(ServiceStatus s) { Protection = s.Protection; State = s.State; started = s.ConnectedAt; SetTraffic(s.State == ConnectionState.Connected ? s.Traffic : null); if (s.Error is not null) Banner = s.Error; }
+    private void ApplyStatus(ServiceStatus s) { appliedNetBirdPolicy = s.NetBirdPolicyKey; Protection = s.Protection; State = s.State; started = s.ConnectedAt; SetTraffic(s.State == ConnectionState.Connected ? s.Traffic : null); if (s.Error is not null) Banner = s.Error; }
     private void SetTraffic(TrafficSnapshot? value)
     {
         if (value is null) { DownloadHistory = Array.Empty<double>(); UploadHistory = Array.Empty<double>(); }

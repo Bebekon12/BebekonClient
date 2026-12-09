@@ -12,7 +12,7 @@ public sealed record ServiceRequest(string Operation, ConnectSpec? Spec = null, 
     string? Zapret = null, string[]? ZapretHosts = null, string[]? ZapretList = null);
 public sealed record ProtectionStatus(int Filters, int PersistentFilters, string? Error = null, string[]? GuardTargets = null, int DestinationFilters = 0, bool DestinationGuardEnabled = false);
 public sealed record ServiceStatus(ConnectionState State, string? Error = null, DateTimeOffset? ConnectedAt = null, int? CorePid = null,
-    TrafficSnapshot? Traffic = null, ProtectionStatus? Protection = null, string? NetBirdInterface = null, bool HasHealthyFallback = false);
+    TrafficSnapshot? Traffic = null, ProtectionStatus? Protection = null, string? NetBirdInterface = null, bool HasHealthyFallback = false, string? NetBirdPolicyKey = null);
 public sealed record ServiceResponse(bool Ok, ServiceStatus Status, string? Message = null, WfpTestResult[]? WfpTest = null, WfpBlockEvent[]? BlockEvents = null, RecentDestination[]? Recent = null, ZapretStatus? Zapret = null);
 public static class PipeProtocol
 {

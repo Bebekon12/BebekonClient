@@ -144,6 +144,7 @@ internal sealed class VpnService : ServiceBase
     private readonly ZapretRunner zapret;
     private CoreTraffic? traffic;
     private ConnectSpec? last;
+    private string? netBirdPolicyKey;
     private volatile ConnectionState state;
     private string? error;
     private DateTimeOffset? connectedAt;
@@ -195,7 +196,8 @@ internal sealed class VpnService : ServiceBase
         if (state == ConnectionState.Connected && core?.Running != true) { state = ConnectionState.Error; error = "Ядро VPN завершилось. Подключитесь заново."; connectedAt = null; File.Delete(Path.Combine(root, "sing-box.json")); }
         return new(state, error, connectedAt, core?.Pid, state == ConnectionState.Connected ? traffic?.Snapshot : null,
             ReadProtection(), state == ConnectionState.Connected ? last?.NetBird?.InterfaceName : null,
-            state == ConnectionState.Connected && traffic?.HasHealthyFallback == true);
+            state == ConnectionState.Connected && traffic?.HasHealthyFallback == true,
+            state == ConnectionState.Connected ? netBirdPolicyKey : null);
     }
     private ProtectionStatus ReadProtection()
     {
@@ -363,6 +365,8 @@ internal sealed class VpnService : ServiceBase
             if (!KillSwitch.TunnelInterfacePresent()) throw new UserError("Windows не подтвердила интерфейс TUN для защиты адресов.");
             KillSwitch.ApplyDestinationFilters(spec.Guard.FilterNetworks, true);
         }
+        netBirdPolicyKey = spec.UseNetBirdIntegration
+            ? NetBirdRouting.PolicyKey(spec, spec.NetBirdPeer, spec.NetBirdControlHosts, spec.NetBird) : null;
         traffic.Start(); last = spec; connectedAt = DateTimeOffset.UtcNow; state = ConnectionState.Connected;
         // zapret must never touch the tunnel's own connections to the VPN servers.
         try { if (await zapret.EnsureExcludedAsync(VpnHosts(spec), ct)) log.Write("zapret exclusions updated for VPN servers."); }

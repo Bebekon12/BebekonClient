@@ -7,6 +7,22 @@ using System.Text.Json.Nodes;
 
 namespace Bebekon.Core;
 
+public sealed class NetBirdPolicyChange
+{
+    private string? candidate, requested;
+
+    public void Reset() { candidate = null; requested = null; }
+
+    public bool ShouldApply(string? installed, string observed)
+    {
+        if (installed is null || installed == observed) { Reset(); return false; }
+        if (candidate != observed) { candidate = observed; requested = null; return false; }
+        if (requested == observed) return false;
+        requested = observed;
+        return true;
+    }
+}
+
 public sealed record NetBirdDnsZone(string Domain, bool IncludesSubdomains, string? Resolver)
 {
     internal bool Matches(string host) => host.Equals(Domain, StringComparison.OrdinalIgnoreCase) ||
@@ -15,6 +31,19 @@ public sealed record NetBirdDnsZone(string Domain, bool IncludesSubdomains, stri
 
 public sealed record NetBirdRouting(string InterfaceName, int? IPv4Index, int? IPv6Index, string? DefaultResolver, IReadOnlyList<NetBirdDnsZone> Zones)
 {
+    public static string PolicyKey(ConnectSpec spec, string? peer, IEnumerable<string>? hosts, NetBirdRouting? routing)
+    {
+        var policy = JsonSerializer.SerializeToUtf8Bytes(new {
+            Peer = routing is null ? null : peer,
+            Hosts = spec.Settings.TunnelMode == TunnelMode.Tun ? NetBirdClient.NormalizeControlHosts(hosts) : [],
+            Adapter = routing?.InterfaceName, IPv4 = routing?.IPv4Index, IPv6 = routing?.IPv6Index,
+            Resolver = spec.Profile.UsesNetBird ? routing?.DefaultResolver : null,
+            Zones = spec.Profile.UsesNetBird ? routing?.Zones.OrderBy(z => z.Domain, StringComparer.Ordinal)
+                .ThenBy(z => z.IncludesSubdomains).ToArray() : null
+        });
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(policy));
+    }
+
     internal string? EffectiveDefaultResolver
     {
         get
