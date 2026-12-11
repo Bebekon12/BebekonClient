@@ -224,12 +224,13 @@ public sealed class Subscription : Observable
     {
         (Upload, Download, Total, Expire, UpdateIntervalHours) = (info.Upload, info.Download, info.Total, info.Expire, info.UpdateIntervalHours);
         (SupportUrl, WebPageUrl, Announce) = (info.SupportUrl, info.WebPageUrl, info.Announce);
-        foreach (var name in new[] { nameof(UsageLabel), nameof(Warning), nameof(HasUsage), nameof(HasWarning), nameof(HasSupport), nameof(HasWebPage), nameof(HasAnnounce) }) Notify(name);
+        foreach (var name in new[] { nameof(UsageLabel), nameof(Warning), nameof(HasUsage), nameof(HasWarning), nameof(HasSupport), nameof(HasWebPage), nameof(HasAnnounce), nameof(SupportUrl), nameof(WebPageUrl), nameof(Announce) }) Notify(name);
     }
+    private long UsedBytes => Upload > long.MaxValue - Download ? long.MaxValue : Upload + Download;
     [JsonIgnore] public string UsageLabel => UsageText(DateTimeOffset.Now);
     public string UsageText(DateTimeOffset now)
     {
-        var used = Upload + Download; var parts = new List<string>();
+        var used = UsedBytes; var parts = new List<string>();
         if (Total > 0) parts.Add($"Осталось {ProviderInfo.Size(Math.Max(0, Total - used))} из {ProviderInfo.Size(Total)}");
         else if (used > 0) parts.Add($"Использовано {ProviderInfo.Size(used)} · без лимита");
         if (Expire is { } expire) parts.Add(expire <= now ? "срок истёк" : "до " + expire.ToLocalTime().ToString("dd.MM.yyyy"));
@@ -241,7 +242,7 @@ public sealed class Subscription : Observable
     {
         if (Expire is { } expire && expire <= now) return "Подписка истекла — продлите её у провайдера";
         if (Expire is { } soon && soon - now < TimeSpan.FromDays(3)) return $"Подписка закончится через {Math.Max(1, (int)Math.Ceiling((soon - now).TotalDays))} дн.";
-        if (Total > 0 && Total - (Upload + Download) <= Total / 10) return Upload + Download >= Total ? "Трафик закончился" : "Осталось мало трафика";
+        if (Total > 0 && Total - UsedBytes <= Total / 10) return UsedBytes >= Total ? "Трафик закончился" : "Осталось мало трафика";
         return "";
     }
     /// <summary>Remote subscriptions refresh at the provider's interval, otherwise every 12 hours.</summary>
@@ -295,6 +296,7 @@ public sealed class Settings
     /// <summary>Sites the automatic profile search must open directly.</summary>
     public string ZapretSites { get; set; } = "youtube.com, i.ytimg.com, discord.com";
     public bool ScanOnOpen { get; set; }
+    public bool ServerListMode { get; set; }
     /// <summary>sing-box urltest across the visible servers instead of the selected one.</summary>
     public bool AutoServer { get; set; }
     /// <summary>Split the TLS ClientHello of direct (non-VPN) connections, against throttling by SNI.</summary>

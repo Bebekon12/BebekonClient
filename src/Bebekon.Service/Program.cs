@@ -57,7 +57,15 @@ internal static class Program
             catch (Exception e) when (e is UserError or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
             {
                 Console.Error.WriteLine(e.Message);
-                Environment.ExitCode = e is UserError ? 2 : 1;
+                Environment.ExitCode = e switch
+                {
+                    UserError => 2,
+                    IOException io when (io.HResult & 0xffff) is 32 or 33 => 3,
+                    UnauthorizedAccessException => 4,
+                    InvalidOperationException => 5,
+                    IOException io when (io.HResult & 0xffff) == 112 => 6,
+                    _ => 1
+                };
             }
             return;
         }
@@ -284,7 +292,7 @@ internal sealed class VpnService : ServiceBase
                         case "ZapretStatus": zapretStatus = zapret.Status(); break;
                         case "ZapretStart":
                             if (console) throw new UserError("Для zapret нужна установленная служба.");
-                            await zapret.StartAsync(request.Zapret ?? throw new UserError("Выберите профиль zapret."), (request.ZapretHosts ?? []).Concat(last is null ? [] : VpnHosts(last)), timeout.Token);
+                            await zapret.StartAsync(request.Zapret ?? throw new UserError("Выберите профиль zapret."), (last is null ? Enumerable.Empty<string>() : VpnHosts(last)).Concat(request.ZapretHosts ?? []), timeout.Token);
                             zapretStatus = zapret.Status(); break;
                         case "ZapretStop": zapret.Stop(); zapretStatus = zapret.Status(); break;
                         case "ZapretReadList":
@@ -298,7 +306,7 @@ internal sealed class VpnService : ServiceBase
                         case "StartCore": if (request.Spec is null) throw new UserError("Не указан сервер."); await StartCoreAsync(request.Spec, timeout.Token); break;
                         case "RestartCore": var spec = request.Spec ?? last ?? throw new UserError("Сначала выберите сервер."); await StartCoreAsync(spec, timeout.Token, restart: true); break;
                         case "ValidateConfig": if (request.Spec is null) throw new UserError("Не указан сервер."); await CoreSession.ValidateAsync(await ResolveNetBirdAsync(request.Spec, timeout.Token), CoreExe, root, timeout.Token); break;
-                        case "GetLogs": var lines = Directory.GetFiles(root, "*.log").SelectMany(File.ReadLines).TakeLast(120); result = new(true, Status(), string.Join(Environment.NewLine, lines)); await PipeProtocol.WriteAsync(pipe, result, timeout.Token); continue;
+                        case "GetLogs": result = new(true, Status(), SafeLog.Recent(root)); await PipeProtocol.WriteAsync(pipe, result, timeout.Token); continue;
                         default: throw new UserError("Неизвестная команда службы.");
                     }
                     result = new(true, Status(), WfpTest: test, BlockEvents: blockEvents, Recent: recent, Zapret: zapretStatus);
@@ -329,7 +337,7 @@ internal sealed class VpnService : ServiceBase
         return spec with
         {
             NetBirdExecutable = executable,
-            NetBird = await NetBirdRouting.DiscoverAsync(spec.NetBirdPeer, ct)
+            NetBird = await NetBirdRouting.DiscoverAsync(spec.NetBirdPeer, ct, includeZones: spec.Profile.UsesNetBird)
         };
     }
     private async Task StartCoreAsync(ConnectSpec spec, CancellationToken ct, bool restart = false)
@@ -350,7 +358,7 @@ internal sealed class VpnService : ServiceBase
         if (persistent && spec.Settings.TunnelMode != TunnelMode.Tun) throw new UserError("Для сохранённой защиты WFP требуется режим TUN.");
         if (persistent && console) throw new UserError("Для сохранённой защиты WFP требуется установленная служба.");
         if (persistent || global) ApplyProtection(spec, persistent, tunnelReady: false);
-        if (restart) StopCore(keepBlocking: true);
+        if (restart) { log.Write("RestartCore requested by client."); StopCore(keepBlocking: true); }
         state = ConnectionState.Connecting; error = null; core?.Dispose();
         traffic?.Dispose(); traffic = new CoreTraffic();
         var path = Path.Combine(root, "sing-box.json"); core = new(CoreExe, coreLog);

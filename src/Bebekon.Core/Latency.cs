@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -10,7 +9,10 @@ namespace Bebekon.Core;
 public sealed record LatencyResult(long? Milliseconds, LatencyMode Mode, DateTimeOffset MeasuredAt, bool TimedOut = false, string? Country = null);
 public sealed class LatencyService(string executable)
 {
-    private readonly ConcurrentDictionary<string, LatencyResult> cache = new();
+    // Store one measurement per node/method, without keeping the serialized credentials.
+    private const int CacheLimit = 8192;
+    private readonly Dictionary<(string Id, LatencyMode Mode), (byte[] Hash, LatencyResult Result)> cache = [];
+    private readonly Queue<(string Id, LatencyMode Mode)> order = [];
     private readonly SemaphoreSlim fastLimit = new(6);
     private readonly SemaphoreSlim exactLimit = new(2);
     public static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
@@ -23,9 +25,15 @@ public sealed class LatencyService(string executable)
     public async Task<LatencyResult> MeasureAsync(Server server, LatencyMode mode, bool force, CancellationToken ct, Action? started = null)
     {
         ct.ThrowIfCancellationRequested();
-        var key = server.Id + mode + ServerRefresh.ConnectionKey(server);
-        if (!force && cache.TryGetValue(key, out var prior) && DateTimeOffset.UtcNow - prior.MeasuredAt < TimeSpan.FromMinutes(3)) return prior;
         if (!Enum.IsDefined(mode)) throw new ArgumentOutOfRangeException(nameof(mode));
+        var key = (server.Id, mode);
+        var hash = SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(ServerRefresh.ConnectionKey(server)));
+        if (!force)
+        {
+            lock (cache)
+                if (cache.TryGetValue(key, out var prior) && hash.AsSpan().SequenceEqual(prior.Hash) &&
+                    DateTimeOffset.UtcNow - prior.Result.MeasuredAt < TimeSpan.FromMinutes(3)) return prior.Result;
+        }
         var limit = mode is LatencyMode.Tcp or LatencyMode.Icmp ? fastLimit : exactLimit;
         await limit.WaitAsync(ct);
         try
@@ -62,9 +70,19 @@ public sealed class LatencyService(string executable)
                 }
                 else if (server.Supported) (ms, probeTimedOut, country) = await ExactAsync(server, mode == LatencyMode.HttpsHead ? HttpMethod.Head : HttpMethod.Get, probeToken);
             }
-            catch (Exception e) when (e is SocketException or PingException or HttpRequestException or OperationCanceledException or UserError or IOException) { ct.ThrowIfCancellationRequested(); }
+            catch (Exception e) when (e is SocketException or PingException or NetworkInformationException or HttpRequestException or OperationCanceledException or UserError or IOException) { ct.ThrowIfCancellationRequested(); }
             ct.ThrowIfCancellationRequested();
-            var result = new LatencyResult(ms, mode, DateTimeOffset.UtcNow, deadline.IsCancellationRequested || probeTimedOut, country); cache[key] = result; return result;
+            var result = new LatencyResult(ms, mode, DateTimeOffset.UtcNow, deadline.IsCancellationRequested || probeTimedOut, country);
+            lock (cache)
+            {
+                if (!cache.ContainsKey(key))
+                {
+                    if (order.Count >= CacheLimit) cache.Remove(order.Dequeue());
+                    order.Enqueue(key);
+                }
+                cache[key] = (hash, result);
+            }
+            return result;
         }
         finally { limit.Release(); }
     }
@@ -92,8 +110,8 @@ public sealed class LatencyService(string executable)
     private async Task<(long? Milliseconds, bool TimedOut, string? Country)> ExactAsync(Server server, HttpMethod method, CancellationToken ct)
     {
         var detect = DetectCountries && CountryInfo.Resolve(server.Name) is null && server.DetectedCountry.Length == 0;
-        var root = Path.Combine(Paths.UserRoot, "runtime", "probe-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(root);
         var spec = new ConnectSpec(server, new(), new(), FreePort(), Convert.ToHexString(RandomNumberGenerator.GetBytes(24)));
+        var root = Path.Combine(Paths.UserRoot, "runtime", "probe-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(root);
         try
         {
             // Startup and child-process shutdown can wait on the OS. Keep both off the
@@ -169,7 +187,7 @@ public sealed class LatencyService(string executable)
         try { return await MeasureHttpAsync(http, HttpMethod.Get, deadline.Token, 1); }
         catch (Exception e) when (e is HttpRequestException or IOException or ObjectDisposedException or OperationCanceledException && !ct.IsCancellationRequested) { return null; }
     }
-    public static HttpClient ProbeClient(ConnectSpec spec) => new(new SocketsHttpHandler { Proxy = new WebProxy("socks5://127.0.0.1:" + spec.ProbePort) { Credentials = new NetworkCredential("bebekon", spec.ProbePassword) }, UseProxy = true, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(4) };
+    public static HttpClient ProbeClient(ConnectSpec spec) => new(new SocketsHttpHandler { Proxy = new WebProxy("socks5://127.0.0.1:" + spec.ProbePort) { Credentials = new NetworkCredential("bebekon", spec.ProbePassword) }, UseProxy = true, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(4), MaxResponseContentBufferSize = 16 * 1024 };
     public static async Task<string> VpnIpAsync(ConnectSpec spec, CancellationToken ct)
     {
         using var http = ProbeClient(spec); var text = (await http.GetStringAsync("https://api.ipify.org", ct)).Trim();

@@ -17,7 +17,7 @@ namespace Bebekon.Service;
 /// </summary>
 internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
 {
-    private readonly string home = Path.Combine(root, "zapret");
+    private string Home => CurrentPackage(root);
     private const string Marker = "# bebekon-vpn: VPN servers (managed automatically)";
     private Process? process;
     private IntPtr job;
@@ -26,10 +26,10 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
     private string? error;
     private string[] excluded = [];
     private readonly object gate = new();
-    private string Bin => Path.Combine(home, "bin");
-    private string Lists => Path.Combine(home, "lists");
-    private string Profiles => Path.Combine(home, "profiles");
-    private string Manifest => Path.Combine(home, "manifest.json");
+    private string Bin => Path.Combine(Home, "bin");
+    private string Lists => Path.Combine(Home, "lists");
+    private string Profiles => Path.Combine(Home, "profiles");
+    private string Manifest => Path.Combine(Home, "manifest.json");
     public bool Running { get { lock (gate) return process is { HasExited: false }; } }
 
     private sealed record ImportManifest(DateTimeOffset Imported, Dictionary<string, string> Hashes);
@@ -56,6 +56,26 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
     internal static FileStream LockImport(string root) =>
         OpenProtectedFile(Path.Combine(root, "zapret-import.lock"), FileMode.OpenOrCreate, FileShare.Delete);
 
+    private static string CurrentPackage(string root)
+    {
+        var marker = Path.Combine(root, "zapret-current");
+        string name;
+        try { name = File.ReadAllText(marker); }
+        catch (FileNotFoundException) { return Path.Combine(root, "zapret"); }
+        catch (DirectoryNotFoundException) { return Path.Combine(root, "zapret"); }
+        if (!ProtectedServiceStorage.IsZapretPackage(name)) throw new UserError("Повреждён указатель пакета zapret. Повторите импорт.");
+        return Path.Combine(root, name);
+    }
+
+    private static void TryRemoveRetired(string path)
+    {
+        // WinDivert or a virus scanner can still hold an image after the process exits.
+        // Cleanup is retried on the next import and cannot invalidate a committed switch.
+        try { if (Directory.Exists(path)) Directory.Delete(path, true); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
     private static void RestorePreviousImport(string home)
     {
         if (!Directory.Exists(home) && Directory.Exists(home + ".old"))
@@ -65,7 +85,7 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
     internal static void RecoverImport(string root)
     {
         var home = Path.Combine(root, "zapret");
-        if (Directory.Exists(home) || !Directory.Exists(home + ".old")) return;
+        if (File.Exists(Path.Combine(root,"zapret-current")) || Directory.Exists(home) || !Directory.Exists(home + ".old")) return;
         try
         {
             using var lease = LockImport(root);
@@ -80,32 +100,77 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
         if (!Path.IsPathFullyQualified(source) || source.StartsWith(@"\\")) throw new UserError("Выберите локальную папку zapret.");
         source = Path.GetFullPath(source);
         var bin = Path.Combine(source, "bin"); var lists = Path.Combine(source, "lists");
-        foreach (var path in new[] { bin, lists })
+        foreach (var path in new[] { bin, lists, Path.Combine(source,"lua"), Path.Combine(source,"utils") })
             for (var directory = new DirectoryInfo(path); directory is not null; directory = directory.Parent)
                 if (directory.Exists && directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
                     throw new UserError("Выберите папку zapret без перенаправлений.");
-        foreach (var required in new[] { "winws.exe", "WinDivert.dll", "WinDivert64.sys" })
+        if (!File.Exists(Path.Combine(bin,"winws.exe")) && !File.Exists(Path.Combine(bin,"winws2.exe"))) throw new UserError("В bin отсутствует winws.exe или winws2.exe.");
+        foreach (var required in new[] { "WinDivert.dll", "WinDivert64.sys" })
             if (!File.Exists(Path.Combine(bin, required))) throw new UserError("В папке нет bin\\" + required + ".");
         if (!Directory.Exists(lists)) throw new UserError("В папке нет lists.");
         using var lease = LockImport(root);
-        var home = Path.Combine(root, "zapret");
-        var staging = home + ".new";
-        var previous = home + ".old";
-        RestorePreviousImport(home);
-        if (Directory.Exists(previous)) Directory.Delete(previous, true);
-        if (Directory.Exists(staging)) Directory.Delete(staging, true);
+        var legacy = Path.Combine(root, "zapret");
+        var marker = Path.Combine(root, "zapret-current");
+        if (!File.Exists(marker)) RestorePreviousImport(legacy);
+        var name = "zapret.pkg-" + Guid.NewGuid().ToString("N");
+        var candidate = Path.Combine(root, name);
+        var temporaryMarker = marker + ".tmp";
         try
         {
-            BuildImport(source, bin, lists, staging);
-            if (Directory.Exists(home)) Directory.Move(home, previous);
-            try { Directory.Move(staging, home); }
-            catch { RestorePreviousImport(home); throw; }
+            BuildImport(source, bin, lists, candidate, CurrentPackage(root));
+            if (!File.Exists(marker) && !Directory.Exists(legacy))
+            {
+                Directory.Move(candidate, legacy);
+            }
+            else
+            {
+                // Both files live on the same volume. A crash leaves either the old
+                // package or the complete new package selected.
+                File.Delete(temporaryMarker);
+                using (var stream = OpenProtectedFile(temporaryMarker, FileMode.CreateNew, FileShare.None))
+                {
+                    stream.Write(Encoding.ASCII.GetBytes(name));
+                    stream.Flush(true);
+                }
+                File.Move(temporaryMarker, marker, overwrite: true);
+            }
         }
-        finally { if (Directory.Exists(staging)) Directory.Delete(staging, true); }
-        if (Directory.Exists(previous)) Directory.Delete(previous, true);
+        catch
+        {
+            TryRemoveRetired(candidate);
+            throw;
+        }
+
+        try { CleanRetiredPackages(root); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // The new pointer is already committed. Retry housekeeping on the next import.
+        }
     }
 
-    private static void BuildImport(string source, string bin, string lists, string staging)
+    private static void CleanRetiredPackages(string root)
+    {
+        var current = CurrentPackage(root);
+        using var services = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services");
+        var driverPaths = new List<string>();
+        if (services is not null)
+            foreach (var service in services.GetSubKeyNames().Where(n => n.StartsWith("WinDivert", StringComparison.OrdinalIgnoreCase)))
+            {
+                using var driver = services.OpenSubKey(service);
+                if (driver?.GetValue("ImagePath") is string image)
+                    driverPaths.Add(image.Trim('"').Replace(@"\??\", "", StringComparison.Ordinal));
+            }
+        foreach (var directory in Directory.GetDirectories(root, "zapret*"))
+        {
+            var leaf = Path.GetFileName(directory);
+            if (!directory.Equals(current, StringComparison.OrdinalIgnoreCase) &&
+                !driverPaths.Any(p => p.StartsWith(directory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) &&
+                (leaf is "zapret" or "zapret.old" or "zapret.new" || ProtectedServiceStorage.IsZapretPackage(leaf)))
+                TryRemoveRetired(directory);
+        }
+    }
+
+    private static void BuildImport(string source, string bin, string lists, string staging, string previous)
     {
         var acl = new DirectorySecurity();
         SetImportAcl(acl, InheritanceFlags.ObjectInherit | InheritanceFlags.ContainerInherit);
@@ -121,25 +186,37 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
             using var output = OpenProtectedFile(to, FileMode.CreateNew, FileShare.None);
             input.CopyTo(output);
         }
+        bool v2 = File.Exists(Path.Combine(bin,"winws2.exe"));
+        if (v2 && Directory.Exists(Path.Combine(source,"lua")))
+        {
+            var lua = Path.Combine(staging,"lua");
+            new DirectoryInfo(lua).Create(acl);
+            foreach (var file in Directory.GetFiles(Path.Combine(source,"lua"),"*.lua"))
+            {
+                var target = Path.Combine(lua,Path.GetFileName(file));
+                Copy(file,target,8*1024*1024);
+                hashes["lua/"+Path.GetFileName(file)] = Hash(target);
+            }
+        }
         foreach (var file in Directory.GetFiles(bin))
         {
             var ext = Path.GetExtension(file).ToLowerInvariant();
             if (ext is not (".exe" or ".dll" or ".sys" or ".bin")) continue;
             var target = Path.Combine(staging, "bin", Path.GetFileName(file));
             Copy(file, target, 64L * 1024 * 1024);
-            if (ext is ".exe" or ".dll" or ".sys") hashes[Path.GetFileName(file)] = Hash(target);
+            if (v2 || ext is ".exe" or ".dll" or ".sys") hashes[Path.GetFileName(file)] = Hash(target);
         }
         foreach (var file in Directory.GetFiles(lists, "*.txt")) Copy(file, Path.Combine(staging, "lists", Path.GetFileName(file)), 16L * 1024 * 1024);
-        var profiles = 0;
-        foreach (var file in Directory.GetFiles(source, "general*.bat").Where(f => Zapret.ProfileName().IsMatch(Path.GetFileName(f))))
+        // A distribution update normally omits custom lists. Keep the user's entries from
+        // the protected package, never its automatically managed VPN address block.
+        foreach (var list in Zapret.UserLists.Where(n => n.EndsWith("-user.txt", StringComparison.Ordinal)))
         {
-            var copy = Path.Combine(staging, "profiles", Path.GetFileName(file));
-            Copy(file, copy, 512 * 1024);
-            try { Zapret.Parse(Path.GetFileName(file), File.ReadAllText(copy), Path.Combine(staging, "bin"), Path.Combine(staging, "lists")); }
-            catch (UserError) { File.Delete(copy); continue; }
-            profiles++;
+            var target = Path.Combine(staging, "lists", list);
+            var prior = Path.Combine(previous, "lists", list);
+            if (File.Exists(target) || !File.Exists(prior) || File.GetAttributes(prior).HasFlag(FileAttributes.ReparsePoint)) continue;
+            using var writer = new StreamWriter(OpenProtectedFile(target, FileMode.CreateNew, FileShare.None));
+            foreach (var line in File.ReadLines(prior).TakeWhile(line => line != Marker)) writer.WriteLine(line);
         }
-        if (profiles == 0) throw new UserError("В папке нет поддерживаемых профилей general*.bat.");
         // Same defaults as service.bat: user lists must exist and never be empty.
         void WriteNew(string path, string content)
         {
@@ -149,6 +226,16 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
         void Default(string name, string content) { var path = Path.Combine(staging, "lists", name); if (!File.Exists(path)) WriteNew(path, content); }
         Default("ipset-exclude-user.txt", "203.0.113.113/32\r\n"); Default("list-general-user.txt", "domain.example.abc\r\n"); Default("list-exclude-user.txt", "domain.example.abc\r\n");
         Default("ipset-all.txt", "");
+        var profiles = 0;
+        foreach (var (parsed, batch) in Zapret.ReadProfiles(source))
+        {
+            if (!File.Exists(Path.Combine(staging, "bin", parsed.Executable))) continue;
+            if (parsed.Arguments.Where(a => a.StartsWith("--lua-init=@", StringComparison.Ordinal))
+                .Any(a => !hashes.ContainsKey("lua/" + Path.GetFileName(a)))) continue;
+            WriteNew(Path.Combine(staging, "profiles", parsed.Name), batch);
+            profiles++;
+        }
+        if (profiles == 0) throw new UserError("В папке нет поддерживаемых профилей general*.bat.");
         WriteNew(Path.Combine(staging, "manifest.json"), JsonSerializer.Serialize(new ImportManifest(DateTimeOffset.UtcNow, hashes), Json.Options));
     }
 
@@ -170,7 +257,7 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
         {
             return new(true, Running, running, "Не удалось прочитать импорт zapret. Импортируйте папку заново.");
         }
-        lock (gate) return new(File.Exists(Manifest), process is { HasExited: false }, running, error, names, summaries, imported);
+        lock (gate) return new(File.Exists(Manifest), process is { HasExited: false }, running, error, names, summaries, imported, File.Exists(Path.Combine(Bin, "winws2.exe")));
     }
 
     private ZapretProfile Load(string name)
@@ -183,32 +270,48 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
 
     public async Task StartAsync(string profile, IEnumerable<string> vpnHosts, CancellationToken ct)
     {
+        var addresses = await ResolveAsync(vpnHosts, ct);
+        await StartResolvedAsync(profile, addresses, ct);
+    }
+
+    private async Task StartResolvedAsync(string profile, string[] addresses, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
         Stop();
         activePackage = LockImport(root);
-        try { await StartProcessAsync(profile, vpnHosts, ct); }
+        try { await StartProcessAsync(profile, addresses, ct); }
         catch { Stop(); throw; }
     }
 
-    private async Task StartProcessAsync(string profile, IEnumerable<string> vpnHosts, CancellationToken ct)
+    private async Task StartProcessAsync(string profile, string[] addresses, CancellationToken ct)
     {
         if (!File.Exists(Manifest)) throw new UserError("Сначала импортируйте папку zapret.");
         var parsed = Load(profile);
         var manifest = JsonSerializer.Deserialize<ImportManifest>(File.ReadAllText(Manifest), Json.Options);
-        if (manifest?.Hashes == null || !new[] { "winws.exe", "WinDivert.dll", "WinDivert64.sys" }.All(
+        if (manifest?.Hashes == null || !new[] { parsed.Executable, "WinDivert.dll", "WinDivert64.sys" }.All(
             required => manifest.Hashes.Keys.Contains(required, StringComparer.OrdinalIgnoreCase)))
             throw new UserError("Импорт zapret повреждён. Импортируйте папку заново.");
         foreach (var (file, hash) in manifest.Hashes)
-            if (Path.GetFileName(file) != file || file.Contains(':') || !File.Exists(Path.Combine(Bin, file)) || Hash(Path.Combine(Bin, file)) != hash) throw new UserError("Файлы zapret изменены. Импортируйте папку заново.");
-        var foreign = Process.GetProcessesByName("winws");
+        {
+            var isLua = file.StartsWith("lua/",StringComparison.Ordinal);
+            var leaf = isLua ? file[4..] : file;
+            if (leaf.Length==0 || Path.GetFileName(leaf)!=leaf || leaf.Contains(':') || leaf is "." or "..") throw new UserError("Некорректный манифест zapret.");
+            var path = Path.Combine(isLua ? Path.Combine(Home,"lua") : Bin,leaf);
+            if (!File.Exists(path) || Hash(path)!=hash) throw new UserError("Файлы zapret изменены. Импортируйте папку заново.");
+        }
+        foreach (var init in parsed.Arguments.Where(a=>a.StartsWith("--lua-init=@")))
+            if (!manifest.Hashes.ContainsKey("lua/"+Path.GetFileName(init))) throw new UserError("Lua-модуль отсутствует в манифесте.");
+        var foreign = Process.GetProcessesByName("winws").Concat(Process.GetProcessesByName("winws2")).ToArray();
         if (foreign.Length > 0) { foreach (var p in foreign) p.Dispose(); throw new UserError("Уже работает другой zapret (general.bat или служба zapret). Остановите его, и Bebekon запустит свой."); }
-        excluded = await ExcludeAsync(vpnHosts, ct);
+        await WriteExclusionsAsync(addresses, ct);
+        excluded = addresses;
         var output = new StringBuilder();
         lock (gate)
         {
             job = CreateJobObject(IntPtr.Zero, null);
             var limit = new JobInfo(); limit.Basic.LimitFlags = 0x2000;
             if (job == IntPtr.Zero || !SetInformationJobObject(job, 9, ref limit, (uint)Marshal.SizeOf<JobInfo>())) throw new UserError("Не удалось подготовить запуск zapret.");
-            var info = new ProcessStartInfo(Path.Combine(Bin, "winws.exe")) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Bin, RedirectStandardOutput = true, RedirectStandardError = true };
+            var info = new ProcessStartInfo(Path.Combine(Bin, parsed.Executable)) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Bin, RedirectStandardOutput = true, RedirectStandardError = true };
             foreach (var arg in parsed.Arguments) info.ArgumentList.Add(arg);
             process = new Process { StartInfo = info, EnableRaisingEvents = true };
             process.OutputDataReceived += (_, e) => { if (e.Data is { } line && output.Length < 4000) lock (output) output.AppendLine(line); };
@@ -239,14 +342,17 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
     {
         if (!Running || running is not { } profile) return false;
         var addresses = await ResolveAsync(vpnHosts, ct);
-        if (addresses.All(excluded.Contains)) return false;
-        await StartAsync(profile, vpnHosts, ct);
+        var prior = excluded.ToHashSet(StringComparer.Ordinal);
+        if (addresses.All(prior.Contains)) return false;
+        // A profile may also exclude subscription nodes that are not in the current tunnel.
+        // Preserve them when switching servers, with a hard bound on retained DNS results.
+        var combined = addresses.Concat(excluded).Distinct(StringComparer.Ordinal).Take(4096).ToArray();
+        await StartResolvedAsync(profile, combined, ct);
         return true;
     }
 
-    private async Task<string[]> ExcludeAsync(IEnumerable<string> hosts, CancellationToken ct)
+    private async Task WriteExclusionsAsync(string[] addresses, CancellationToken ct)
     {
-        var addresses = await ResolveAsync(hosts, ct);
         var path = Path.Combine(Lists, "ipset-exclude-user.txt");
         var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : [];
         var start = lines.IndexOf(Marker);
@@ -254,21 +360,38 @@ internal sealed class ZapretRunner(string root, SafeLog log) : IDisposable
         while (lines.Count > 0 && lines[^1].Trim().Length == 0) lines.RemoveAt(lines.Count - 1);
         if (lines.Count == 0) lines.Add("203.0.113.113/32");
         if (addresses.Length > 0) { lines.Add(Marker); lines.AddRange(addresses); }
-        await File.WriteAllLinesAsync(path, lines, ct);
-        return addresses;
+        await File.WriteAllLinesAsync(path + ".new", lines, ct);
+        File.Move(path + ".new", path, true);
     }
-    private static async Task<string[]> ResolveAsync(IEnumerable<string> hosts, CancellationToken ct)
+    // The helper serializes IPC. A large subscription must not monopolize it for
+    // 256 consecutive DNS timeouts or prevent an explicit VPN disconnect.
+    internal static async Task<string[]> ResolveAsync(IEnumerable<string> hosts, CancellationToken ct)
     {
         var result = new SortedSet<string>(StringComparer.Ordinal);
+        var names = new List<string>();
+        static string Prefix(IPAddress ip) => ip + (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? "/32" : "/128");
         foreach (var host in hosts.Where(h => !string.IsNullOrWhiteSpace(h)).Distinct(StringComparer.OrdinalIgnoreCase).Take(256))
         {
-            try
-            {
-                var addresses = IPAddress.TryParse(host, out var literal) ? [literal] : await Dns.GetHostAddressesAsync(host, ct).WaitAsync(TimeSpan.FromSeconds(4), ct);
-                foreach (var address in addresses) result.Add(address + (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? "/32" : "/128"));
-            }
-            catch (Exception e) when (e is System.Net.Sockets.SocketException or TimeoutException or ArgumentException) { }
+            if (IPAddress.TryParse(host, out var address)) result.Add(Prefix(address));
+            else names.Add(host);
         }
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromSeconds(4));
+        try
+        {
+            await Parallel.ForEachAsync(names, new ParallelOptions { MaxDegreeOfParallelism = 6, CancellationToken = budget.Token },
+                async (host, token) =>
+                {
+                    try
+                    {
+                        var addresses = await Dns.GetHostAddressesAsync(host, token).WaitAsync(token);
+                        lock (result) foreach (var address in addresses) result.Add(Prefix(address));
+                    }
+                    catch (Exception e) when (e is System.Net.Sockets.SocketException or ArgumentException) { }
+                });
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        ct.ThrowIfCancellationRequested();
         return [.. result];
     }
 

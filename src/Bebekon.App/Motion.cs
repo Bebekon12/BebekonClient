@@ -21,9 +21,14 @@ public static class Motion
     public static readonly DependencyProperty SwitchOffsetProperty = DependencyProperty.RegisterAttached("SwitchOffset", typeof(double), typeof(Motion), new PropertyMetadata(0d, OffsetChanged));
     public static void SetSwitchOffset(DependencyObject obj, double value) => obj.SetValue(SwitchOffsetProperty, value);
     public static double GetSwitchOffset(DependencyObject obj) => (double)obj.GetValue(SwitchOffsetProperty);
+    private static int nextCleanup = 500;
     private static void Track(FrameworkElement element)
     {
-        if (Elements.Count > 500) Elements.RemoveAll(reference => !reference.TryGetTarget(out _));
+        if (Elements.Count >= nextCleanup)
+        {
+            Elements.RemoveAll(reference => !reference.TryGetTarget(out _));
+            nextCleanup = Elements.Count + 500;
+        }
         Elements.Add(new(element));
     }
     private static void InteractiveChanged(DependencyObject obj, DependencyPropertyChangedEventArgs args)

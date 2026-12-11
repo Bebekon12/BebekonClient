@@ -1,10 +1,18 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework></TargetFramework>
+    <TargetFrameworks>net10.0-windows;net10.0</TargetFrameworks>
+  </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Bebekon.Tests" />
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.12" />
-    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.12" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.12" Condition="'$(TargetFramework)' == 'net10.0-windows'" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.12" Condition="'$(TargetFramework)' == 'net10.0-windows'" />
     <PackageReference Include="YamlDotNet" Version="18.1.0" />
     <PackageReference Include="Tomlyn" Version="2.10.1" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <InternalsVisibleTo Include="bebekon-backend" />
+    <Compile Remove="Ipc.cs;ServiceInstaller.cs;ServiceIdentity.cs;ProtectedServiceStorage.cs;KillSwitch*.cs" />
   </ItemGroup>
   <ItemGroup><EmbeddedResource Include="../../resources/flags/countries.json" LogicalName="Bebekon.Core.Countries.json" /></ItemGroup>
   <ItemGroup>

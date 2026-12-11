@@ -16,13 +16,13 @@ public sealed partial class MainViewModel
     private Task? endpointLookup;
     private DateTimeOffset endpointAttempted;
     private readonly LocationLookup mapLookup = new();
-    public GeoPoint? MapDestination => MapLocationEnabled && SelectedServer?.Id == mapEndpointServer ? mapEndpoint?.Point : null;
+    public GeoPoint? MapDestination => MapLocationEnabled && ActiveNode?.Id == mapEndpointServer ? mapEndpoint?.Point : null;
     public string MapCountry => MapDestination is null ? "" : mapEndpoint?.Country ?? "";
-    public string SelectedCountry => CountryInfo.Resolve(SelectedServer?.Name) ?? (MapCountry.Length > 0 ? MapCountry : SelectedServer?.DetectedCountry ?? "");
+    public string SelectedCountry => CountryInfo.Resolve(ActiveNode?.Name) ?? (MapCountry.Length > 0 ? MapCountry : ActiveNode?.DetectedCountry ?? "");
     private void ResetMapDestination() { mapEndpoint = null; mapEndpointServer = null; endpointLookupKey = null; Notify(nameof(MapDestination)); Notify(nameof(MapCountry)); Notify(nameof(SelectedCountry)); }
     public bool MapLocationEnabled {
         get => Settings.MapLocation;
-        set { Settings.MapLocation = value; Save(); Notify(); QueueApply(); ResetMapDestination(); if (!value) MapOrigin = null; else { originChecked = default; originAttempted = default; _ = RefreshMapOriginAsync(); } }
+        set { Settings.MapLocation = value; Save(); Notify(); Notify(nameof(MapHint)); QueueApply(); ResetMapDestination(); if (!value) MapOrigin = null; else { originChecked = default; originAttempted = default; _ = RefreshMapOriginAsync(); } }
     }
     private Task RefreshMapOriginAsync()
     {
@@ -54,22 +54,23 @@ public sealed partial class MainViewModel
     private Task RefreshMapDestinationAsync()
     {
         if (endpointLookup is { IsCompleted: false }) return endpointLookup;
-        if (!MapLocationEnabled || !Connected || ConnectionBusy || spec is null || spec.OriginProbePort == 0 || appliedConfigurationVersion != configurationVersion || CountryInfo.Resolve(SelectedServer?.Name) is not null || !System.Net.IPAddress.TryParse(VpnIp, out var address)) return Task.CompletedTask;
-        var key = spec.Server.Id + "/" + address;
+        if (!MapLocationEnabled || !Connected || ConnectionBusy || spec is null || spec.OriginProbePort == 0 || appliedConfigurationVersion != configurationVersion || CountryInfo.Resolve(ActiveNode?.Name) is not null || !System.Net.IPAddress.TryParse(VpnIp, out var address)) return Task.CompletedTask;
+        if (ActiveNode is not { } target || AutoActive && ActiveAutoServer is null) return Task.CompletedTask;
+        var key = target.Id + "/" + address;
         if (endpointLookupKey == key && (mapEndpoint is not null || DateTimeOffset.UtcNow - endpointAttempted < TimeSpan.FromSeconds(30))) return Task.CompletedTask;
         if (endpointLookupKey != key) { mapEndpoint = null; mapEndpointServer = null; Notify(nameof(MapDestination)); Notify(nameof(MapCountry)); Notify(nameof(SelectedCountry)); }
         endpointLookupKey = key; endpointAttempted = DateTimeOffset.UtcNow;
-        return endpointLookup = LookupMapDestinationAsync(spec, address.ToString());
+        return endpointLookup = LookupMapDestinationAsync(spec, target.Id, address.ToString());
     }
-    private async Task LookupMapDestinationAsync(ConnectSpec current, string ip)
+    private async Task LookupMapDestinationAsync(ConnectSpec current, string serverId, string ip)
     {
             try {
                 using var http = LatencyService.ProbeClient(current with { ProbePort = current.OriginProbePort }); http.MaxResponseContentBufferSize = 16 * 1024;
                 var result = await mapLookup.LookupAsync(http, ip, lifetime.Token);
-                if (result is not null && MapLocationEnabled && Connected && ReferenceEquals(spec, current) && SelectedServer?.Id == current.Server.Id && System.Net.IPAddress.TryParse(VpnIp, out var actual) && actual.Equals(System.Net.IPAddress.Parse(ip))) {
-                    mapEndpoint = result; mapEndpointServer = current.Server.Id; Notify(nameof(MapDestination)); Notify(nameof(MapCountry)); Notify(nameof(SelectedCountry));
+                if (result is not null && MapLocationEnabled && Connected && ReferenceEquals(spec, current) && ActiveNode?.Id == serverId && System.Net.IPAddress.TryParse(VpnIp, out var actual) && actual.Equals(System.Net.IPAddress.Parse(ip))) {
+                    mapEndpoint = result; mapEndpointServer = serverId; Notify(nameof(MapDestination)); Notify(nameof(MapCountry)); Notify(nameof(SelectedCountry));
                     // Remember the exit country, so the list flag stays after disconnecting.
-                    if (result.Country.Length > 0 && SelectedServer is { } server && server.CountryCode != result.Country) { server.DetectedCountry = result.Country; Save(); }
+                    if (result.Country.Length > 0 && ActiveNode is { } server && server.CountryCode != result.Country) { server.DetectedCountry = result.Country; Save(); }
                 }
                 return;
             } catch (Exception e) when (e is HttpRequestException or OperationCanceledException or FormatException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException) { }

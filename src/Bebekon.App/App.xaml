@@ -2,6 +2,7 @@
  <Application.Resources>
   <ResourceDictionary>
    <ResourceDictionary.MergedDictionaries><ResourceDictionary Source="Theme.xaml"/></ResourceDictionary.MergedDictionaries>
+   <BitmapImage x:Key="BrandImage" UriSource="/Bebekon.App;component/resources/snowman.png" DecodePixelWidth="240" CacheOption="OnLoad"/>
    <BooleanToVisibilityConverter x:Key="BoolVisibility"/>
    <local:InverseBoolVisibilityConverter x:Key="InverseBoolVisibility"/>
    <local:LatencyBrushConverter x:Key="LatencyBrush"/>

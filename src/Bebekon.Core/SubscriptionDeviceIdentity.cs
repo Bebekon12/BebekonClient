@@ -7,7 +7,7 @@ namespace Bebekon.Core;
 /// <summary>Stable app-specific HWID for subscription licensing; never sends the raw Windows identifier.</summary>
 internal static class SubscriptionDeviceIdentity
 {
-    private static readonly Lazy<string> Header = new(ReadWindowsIdentity);
+    private static readonly Lazy<string> Header = new(() => OperatingSystem.IsLinux() ? ReadLinuxIdentity() : ReadWindowsIdentity());
     public static string Get() => Header.Value;
 
     internal static string Derive(string machineGuid)
@@ -20,6 +20,7 @@ internal static class SubscriptionDeviceIdentity
 
     private static string ReadWindowsIdentity()
     {
+        if (!OperatingSystem.IsWindows()) throw Unavailable();
         try
         {
             using var registry = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
@@ -30,6 +31,20 @@ internal static class SubscriptionDeviceIdentity
         {
             throw Unavailable();
         }
+    }
+
+    private static string ReadLinuxIdentity()
+    {
+        try
+        {
+            if (Guid.TryParse(File.ReadAllText("/etc/machine-id").Trim(), out var id) && id != Guid.Empty)
+            {
+                var hash = SHA256.HashData(Encoding.UTF8.GetBytes("BebekonVPN.linux.subscription-device.v1:" + id.ToString("N")));
+                return "linux-" + Convert.ToHexString(hash.AsSpan(0, 16)).ToLowerInvariant();
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        throw new UserError("Не удалось получить идентификатор Linux для подписки.");
     }
 
     private static UserError Unavailable() => new("Не удалось получить постоянный идентификатор устройства для подписки. Проверьте доступ к идентификатору Windows и повторите загрузку.");

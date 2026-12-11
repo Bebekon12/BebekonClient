@@ -40,7 +40,19 @@ internal static class SmokeHarness
         store.Save(data);
         var vm = new MainViewModel(store);
         if (vm.AccentColor != "Blue" || store.Load().Settings.DesignVersion != 1) throw new InvalidOperationException("Existing settings must adopt the Night Track theme once.");
-        vm.AccentColor = "Violet"; vm.Dispose(); vm = new MainViewModel(store);
+        vm.AccentColor = "Violet"; vm.Dispose();
+        vm = new MainViewModel(store, new ServiceClient(), null, async (server, mode, _, ct, started) =>
+        {
+            started?.Invoke();
+            await Task.Delay(65, ct);
+            if (mode == LatencyMode.Tcp) return new(null, mode, DateTimeOffset.UtcNow);
+            return new(Math.Max(8, 320 - 27 * server.Port % 300), mode, DateTimeOffset.UtcNow);
+        });
+        if (vm.ListMode) throw new InvalidOperationException("The initial layout must use two server columns.");
+        vm.Settings.EnabledIntegrations = ["netbird"];
+        typeof(MainViewModel).GetMethod("ShowNetBird", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(vm, [new NetBirdStatus(true, "Connected", "192.0.2.31", null, [])]);
+        typeof(MainViewModel).GetProperty(nameof(vm.Uplink))!.SetValue(vm, "Wi-Fi");
         if (vm.AccentColor != "Violet") throw new InvalidOperationException("A later custom accent must survive restart.");
         vm.AccentColor = "Blue";
         vm.MapOrigin = new GeoPoint(37.6, 55.7); // Deterministic map fixture; never saved or queried in QA.
@@ -66,14 +78,30 @@ internal static class SmokeHarness
         await CheckCaptionButtonsAsync(window, vm, report);
         await CheckWindowRestorationAsync(window, vm, report);
         await ConnectionChecks.RunAsync(Path.Combine(Root, "connection-regression"));
+        await CheckRefreshOrderAsync(report);
         await CheckStaleLatencyAsync(report);
         await CheckLiveLatencySortingAsync(report);
         CheckNetworkEditors(report);
         var hiddenSub = vm.Data.Subscriptions[0]; var selectedBeforeHide = vm.SelectedServer;
         vm.ToggleSubscriptionVisibility.Execute(hiddenSub);
         if (vm.ServerRows.Count != 0 || vm.SelectedServer != selectedBeforeHide || vm.Data.Servers.Count == 0) throw new InvalidOperationException("Hiding a subscription must only affect its visible servers.");
+        if (!vm.AllServersHidden || ((Forms.ToolStripMenuItem)window.BuildMenu().Items[2]).DropDownItems.Count != 0)
+            throw new InvalidOperationException("Hidden subscriptions must be absent in the tray and distinct from an empty library.");
         vm.ToggleSubscriptionVisibility.Execute(hiddenSub);
         if (vm.ServerRows.Count == 0) throw new InvalidOperationException("Showing a subscription must restore its server rows.");
+        vm.ServerSearch = "  vmess  ";
+        if (vm.ServerRows.Count != 1 || vm.ServerRows[0].Left.Type != "vmess") throw new InvalidOperationException("Search by protocol must trim whitespace.");
+        vm.FavoritesOnly = true;
+        if (!vm.NoServerMatches) throw new InvalidOperationException("Empty favorites should show the reset action.");
+        vm.FavoriteServer.Execute(vm.Data.Servers[1]);
+        if (vm.NoServerMatches || vm.ServerRows.Count != 1) throw new InvalidOperationException("Favorite must appear immediately.");
+        vm.FavoriteServer.Execute(vm.Data.Servers[1]); vm.ClearServerFilter.Execute(null);
+        if (vm.HasServerFilter || vm.ServerRows.Count != (vm.Data.Servers.Count + 1) / 2) throw new InvalidOperationException("Reset must restore the unfiltered list.");
+        vm.RuleSearch = "no-matching-rule-expected";
+        if (!vm.NoRuleMatches) throw new InvalidOperationException("Rule search with no matches must offer reset.");
+        vm.ClearRuleSearch.Execute(null);
+        if (vm.NoRuleMatches || vm.VisibleRules.Count == 0) throw new InvalidOperationException("Rule reset must restore matches.");
+        report.Add("Hidden subscriptions, tray filtering, protocol search, favorites and rule search reset passed.");
         var previousIds = vm.Data.Subscriptions.Select(s => s.Id).ToHashSet();
         Dialogs.RenderObserver = dialog => dialog.Dispatcher.BeginInvoke(new Action(() => {
             var fields = Descendants(dialog).OfType<TextBox>().ToArray();
@@ -123,6 +151,11 @@ internal static class SmokeHarness
         if (Descendants(home).OfType<ScrollViewer>().Count(v => v.IsVisible && v.ComputedVerticalScrollBarVisibility == Visibility.Visible) != 1) throw new InvalidOperationException("Home must have one shared scroll surface.");
         var scrollHome = Descendants(home).OfType<ScrollViewer>().First(); scrollHome.ScrollToBottom(); await Task.Delay(200); window.UpdateLayout();
         Capture(window, "Home-Servers");
+        if (((Button)home.FindName("HomeVpnControl")).Command != vm.ToggleConnect ||
+            ((Button)home.FindName("HomeBirdControl")).Command != vm.ChangeNetBird ||
+            ((Button)home.FindName("HomeDirectControl")).Command != vm.CheckRoute)
+            throw new InvalidOperationException("Home must expose the same actions as the Connections page.");
+        await CheckScanViewportAsync(window, vm, home, homeServers, scrollHome, report);
         scrollHome.ScrollToTop(); await Task.Delay(100); window.UpdateLayout();
         var serverDock = (Button)home.FindName("OpenServersCard"); var modeDock = (Button)home.FindName("ModeCard");
         if (Math.Abs(serverDock.ActualHeight - modeDock.ActualHeight) > .1 || Math.Abs(serverDock.TranslatePoint(new(), home).Y - modeDock.TranslatePoint(new(), home).Y) > .1 || !ReferenceEquals(serverDock.Style, modeDock.Style)) throw new InvalidOperationException("Home server and routing surfaces must have identical height, alignment and hover style.");
@@ -262,6 +295,10 @@ internal static class SmokeHarness
             vm.SetRecentDomainsForTest([new("git.hai.example", 443, "chrome.exe", "NetBird", DateTimeOffset.UtcNow, 2), new("www.youtube.com", 443, "chrome.exe", "VPN", DateTimeOffset.UtcNow, 5)]);
             dialogName = "PickFromRules"; Dialogs.PickFromRules(vm.ActiveProfile.Rules, vm.ActiveProfile.Folders, keywords: true);
             dialogName = "AddressList"; Dialogs.AddressList("Защита выбранных адресов", "Домены и IP/CIDR", ["chatgpt.com", "203.0.113.0/24"], lines => DestinationGuard.Parse(lines).Entries, () => null);
+            typeof(MainViewModel).GetProperty(nameof(vm.ZapretState))!.SetValue(vm, new ZapretStatus(true, true, "general (EXP).bat", null,
+                ["general.bat", "general (EXP).bat"], ["Zapret 2", "Zapret 2"], DateTimeOffset.UtcNow, true));
+            vm.Settings.ZapretProfile = "general (EXP).bat";
+            vm.Settings.ObhodFolder = @"D:\ZAPRET2";
             dialogName = "Zapret"; Dialogs.ZapretSettings(vm);
             dialogName = "DirectPolicy"; Dialogs.DirectPolicyEditor(new() { Include = ["example.org"] }, "");
             vm.SetRecentDomainsForTest([]);
@@ -274,7 +311,7 @@ internal static class SmokeHarness
             throw new InvalidOperationException("Route check must receive the unsaved editor rule.");
         if (((UIElement)window.Content).Effect is not null || Dialogs.ModalOpen) throw new InvalidOperationException("Closing dialogs must restore the background.");
         report.Add("Rule editor: all six types, optional name, actions and server references; full button areas; modal blur/restoration passed.");
-        report.Add("Six native dialogs rendered with the shared theme, including TrustTunnel transport selection and file import.");
+        report.Add("Native dialogs rendered with the shared theme, including the Zapret 2 profile picker and TrustTunnel transport selection.");
         var originalProfile = vm.ActiveProfile;
         var adminProfile = new Profile { Name = "Правила админа · UI fixture" }; vm.Data.Profiles.Add(adminProfile); vm.ActiveProfile = adminProfile;
         Dialogs.RenderObserver = dialog => dialog.Dispatcher.BeginInvoke(new Action(() => Descendants(dialog).OfType<Button>().Single(b => b.IsDefault).RaiseEvent(new RoutedEventArgs(Button.ClickEvent))));
@@ -413,14 +450,14 @@ internal static class SmokeHarness
         var candidate = new AvailableUpdate(new(next, "fixture.exe", 90 * 1048576, new string('0', 64), "Более плавная работа приложения и улучшения подключения.\nНастройки, подписки и правила будут сохранены."), "fixture.exe");
         window.Hide(); vm.SetAvailableUpdate(candidate);
         if (vm.UpdateOverlayOpen) throw new InvalidOperationException("Updates must not open a window while the app is in the tray.");
-        window.Show(); window.Activate();
+        window.ShowWindow();
         await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
         window.TryShowUpdate();
         await Task.Delay(350); window.UpdateLayout();
         var overlay = (UpdateOverlay)window.FindName("UpdatePopup");
         var surface = (Grid)window.FindName("AppSurface");
         if (!vm.UpdateOverlayOpen || !overlay.IsVisible || surface.IsEnabled || surface.Effect is not System.Windows.Media.Effects.BlurEffect)
-            throw new InvalidOperationException($"The foreground update offer must be modal with a blurred, disabled background. Active={window.IsActive}, visible={window.IsVisible}, open={vm.UpdateOverlayOpen}, overlay={overlay.IsVisible}, enabled={surface.IsEnabled}, effect={surface.Effect?.GetType().Name ?? "none"}.");
+            throw new InvalidOperationException($"The foreground update offer must be modal with a blurred, disabled background. Active={window.IsActive}, state={window.WindowState}, modal={Dialogs.ModalOpen}, canPrompt={vm.CanPromptForUpdate}, visible={window.IsVisible}, open={vm.UpdateOverlayOpen}, overlay={overlay.IsVisible}, enabled={surface.IsEnabled}, effect={surface.Effect?.GetType().Name ?? "none"}.");
         Capture(window, "Update-Available");
         var oldWidth = window.Width; var oldHeight = window.Height; window.Width = 860; window.Height = 660; window.UpdateLayout();
         foreach (var name in new[] { "LaterButton", "UpdateButton" })
@@ -449,7 +486,7 @@ internal static class SmokeHarness
         if (rotation.HasAnimatedProperties || progress.HasAnimatedProperties) throw new InvalidOperationException("Update loading must respect reduced motion.");
         vm.AnimationsEnabled = true; window.Hide();
         if (rotation.HasAnimatedProperties) throw new InvalidOperationException("Hidden update loading must stop animating.");
-        window.Show(); window.Activate();
+        window.ShowWindow();
         Set(vm, nameof(vm.UpdatePercent), 100); Set(vm, nameof(vm.UpdateStage), "Verifying");
         Set(vm, nameof(vm.UpdateStatus), "Проверяем размер и SHA-256…");
         await Task.Delay(300); window.UpdateLayout(); Capture(window, "Update-Verify");
@@ -495,6 +532,8 @@ internal static class SmokeHarness
         foreach (var chart in Descendants(home).OfType<TrafficChart>())
             if (chart.Samples?.Count != 120 || chart.ActualWidth <= 0 || chart.ActualHeight <= 0) throw new InvalidOperationException("Traffic charts must display their measured direction.");
         if (Motion.Enabled && (!shift.HasAnimatedProperties || orbit.HasAnimatedProperties)) throw new InvalidOperationException("Connected motion must replace the loading spinner.");
+        var runner = (SnowRunner)home.FindName("HeroMascot");
+        if (Motion.Enabled && !runner.IsRunning) throw new InvalidOperationException("The running mascot must animate when Home is visible.");
         Capture(window, "Home-Connected");
         var oldWidth = window.Width; var oldHeight = window.Height;
         window.Width = window.MinWidth; window.Height = window.MinHeight; window.UpdateLayout(); Capture(window, "Home-Connected-Minimum");
@@ -503,9 +542,9 @@ internal static class SmokeHarness
         I18n.Set("English"); window.UpdateLayout(); Capture(window, "Home-English-Minimum"); I18n.Set("Русский");
         window.Width = oldWidth; window.Height = oldHeight;
         vm.AnimationsEnabled = false;
-        if (shift.HasAnimatedProperties || orbit.HasAnimatedProperties) throw new InvalidOperationException("Home motion must respect reduced motion.");
+        if (runner.IsRunning || shift.HasAnimatedProperties || orbit.HasAnimatedProperties) throw new InvalidOperationException("Home motion must respect reduced motion.");
         vm.AnimationsEnabled = true; window.Hide();
-        if (shift.HasAnimatedProperties || orbit.HasAnimatedProperties) throw new InvalidOperationException("Home motion must stop while hidden.");
+        if (runner.IsRunning || shift.HasAnimatedProperties || orbit.HasAnimatedProperties) throw new InvalidOperationException("Home motion must stop while hidden.");
         window.Show(); window.Activate(); await Task.Delay(100);
         Set(vm, nameof(vm.State), ConnectionState.Error); Traffic(vm, null); Set(vm, nameof(vm.VpnIp), "—"); Set(vm, nameof(vm.Session), "—");
         window.UpdateLayout(); Capture(window, "Home-Error");
@@ -559,6 +598,28 @@ internal static class SmokeHarness
         var view = Descendants(window).OfType<RulesView>().Single();
         var list = (ListBox)view.FindName("RulesList");
         if (list.ActualHeight < 100) throw new InvalidOperationException($"Routing controls must leave a usable rules viewport at minimum window size, including with a banner: {list.ActualHeight:F1}px.");
+    }
+    private static async Task CheckRefreshOrderAsync(List<string> report)
+    {
+        var store = new StateStore(Path.Combine(Root, "refresh-regression"));
+        store.Save(new AppState { Subscriptions = [new() { Name = "First", Source = "A" }] });
+        using var vm = new MainViewModel(store);
+        var sub = vm.Data.Subscriptions.Single();
+        var pending = new TaskCompletionSource<(List<Server>, ProviderInfo)>();
+        var old = vm.RefreshSubAsync(sub, load: (_, _) => pending.Task);
+        var edit = new Subscription { Name = "Second", Source = "B" };
+        await vm.RefreshSubAsync(sub, edit, (_, _) => Task.FromResult((new List<Server> { new() { Name = "Current" } }, new ProviderInfo { Total = 200 })));
+        pending.SetResult(([new() { Name = "Stale" }], new() { Total = 100 }));
+        if (await old || sub.Source != "B" || sub.Total != 200 || vm.Data.Servers.Single().Name != "Current")
+            throw new InvalidOperationException("A provider reply overtook the user's edit.");
+        pending = new();
+        old = vm.RefreshSubAsync(sub, load: (_, _) => pending.Task);
+        vm.Data.Subscriptions.Remove(sub); vm.Data.Servers.Clear();
+        pending.SetResult(([new() { Name = "Deleted" }], new()));
+        if (await old || vm.Data.Servers.Count != 0) throw new InvalidOperationException("A deleted subscription reappeared.");
+        if (MainViewModel.FormatSession(TimeSpan.FromHours(49)) != "49:00:00" || MainViewModel.FormatSession(TimeSpan.FromSeconds(-1)) != "00:00:00")
+            throw new InvalidOperationException("Session time must survive midnight and clock changes.");
+        report.Add("Stale subscription edits, deletion and long session timing passed.");
     }
     private static async Task CheckStaleLatencyAsync(List<string> report)
     {
@@ -617,6 +678,53 @@ internal static class SmokeHarness
             throw new InvalidOperationException("Canceled probes must leave a stopped scan and accurate counts.");
         report.Add("Live ping sorting: completed green server rises while other probes remain pending; selected server remains unchanged.");
     }
+    private static async Task CheckScanViewportAsync(MainWindow window, MainViewModel vm, HomeView home, ServersView servers, ScrollViewer scroll, List<string> report)
+    {
+        var scanButton = (Button)servers.FindName("ScanButton");
+        var extra = Enumerable.Range(0, 40).Select(i => new Server { Name = $"Node {i:00}", Host = "127.0.0.1", Port = i + 30 }).ToList();
+        foreach (var node in extra) vm.Data.Servers.Add(node);
+        vm.RefreshServers();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        foreach (var list in new[] { false, true })
+        {
+            vm.ListMode = list;
+            vm.SortIndex = 1;
+            window.UpdateLayout();
+            scroll.ScrollToTop(); await Task.Delay(120); window.UpdateLayout();
+            scroll.ScrollToVerticalOffset(440); await Task.Delay(150); window.UpdateLayout();
+            var position = scroll.VerticalOffset;
+            var top = scanButton.TranslatePoint(new(), window).Y;
+            if (position < 350 || top < 45 || top > window.ActualHeight - 60 || ((SnowRunner)home.FindName("HeroMascot")).IsRunning)
+                throw new InvalidOperationException($"Expected the scan toolbar in view and runner stopped, offset={position}, button={top}");
+            var slots = vm.ServerRows.ToArray();
+            var order = slots.Select(s => s.Left).ToArray();
+            scanButton.Focus();
+            var peer = new System.Windows.Automation.Peers.ButtonAutomationPeer(scanButton);
+            ((System.Windows.Automation.Provider.IInvokeProvider)peer).Invoke();
+            while (!vm.Scanning) await Task.Delay(20, limit.Token);
+            void AssertPosition()
+            {
+                window.UpdateLayout();
+                if (Math.Abs(scroll.VerticalOffset - position) > 1 || Math.Abs(scanButton.TranslatePoint(new(), window).Y - top) > 1 ||
+                    !slots.SequenceEqual(vm.ServerRows))
+                    throw new InvalidOperationException($"Scan moved viewport: {position} to {scroll.VerticalOffset}, top={top} to {scanButton.TranslatePoint(new(), window).Y}, list={list}, completed={vm.ScanCompleted}, focus={System.Windows.Input.Keyboard.FocusedElement?.GetType().Name}.");
+            }
+            if (!list)
+            {
+                await Task.Delay(240, limit.Token);
+                AssertPosition();
+                Capture(window, "Home-Checking");
+            }
+            while (vm.Scanning) { await Task.Delay(45, limit.Token); AssertPosition(); }
+            await Task.Delay(170); AssertPosition();
+            if (vm.ScanCompleted != vm.Data.Servers.Count || order.SequenceEqual(vm.ServerRows.Select(s => s.Left)))
+                throw new InvalidOperationException("Expected a complete scan with an actual latency reorder.");
+        }
+        foreach (var node in extra) vm.Data.Servers.Remove(node);
+        vm.ListMode = false;
+        report.Add("Home network actions, two-column default, list and tile scan scroll positions, and off-screen runner suspension passed.");
+    }
+
     private static async Task CheckHomeVirtualizationAsync(MainWindow window, MainViewModel vm, List<string> report)
     {
         vm.Go("Home"); window.UpdateLayout();

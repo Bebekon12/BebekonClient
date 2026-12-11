@@ -34,14 +34,16 @@ public sealed partial class MainViewModel
     {
         var known = ActiveProfile.Folders.Select(f => f.Id).ToHashSet();
         foreach (var rule in ActiveProfile.Rules.Where(r => r.FolderId is { } id && !known.Contains(id))) rule.FolderId = null;
+        var grouped = ActiveProfile.Rules.ToLookup(r => r.FolderId);
         var order = new List<RoutingRule>(); var placed = new HashSet<string>();
         foreach (var rule in ActiveProfile.Rules)
         {
             if (rule.FolderId is not { } id) { order.Add(rule); continue; }
-            if (placed.Add(id)) order.AddRange(ActiveProfile.Rules.Where(r => r.FolderId == id));
+            if (placed.Add(id)) order.AddRange(grouped[id]);
         }
         for (var i = 0; i < order.Count; i++)
         {
+            if (ReferenceEquals(ActiveProfile.Rules[i], order[i])) continue;
             var at = ActiveProfile.Rules.IndexOf(order[i]);
             if (at != i) ActiveProfile.Rules.Move(at, i);
         }
@@ -63,22 +65,25 @@ public sealed partial class MainViewModel
     {
         var ordered = PriorityOrder();
         var units = Units();
-        for (var i = 0; i < ordered.Count; i++)
+        var children = ordered.Where(r => r.FolderId is not null).ToLookup(r => r.FolderId!);
+        var folderPositions = new Dictionary<string, int>();
+        for (var i = 0; i < ordered.Count; i++) ordered[i].Priority = i + 1;
+        foreach (var group in ordered.Where(r => r.FolderId is not null).GroupBy(r => (r.FolderId, Group: RuleGroup(r))))
         {
-            var rule = ordered[i];
-            rule.Priority = i + 1;
-            if (rule.FolderId is { } folder)
+            var siblings = group.ToArray();
+            for (var i = 0; i < siblings.Length; i++)
             {
-                var siblings = ordered.Where(r => r.FolderId == folder && RuleGroup(r) == RuleGroup(rule)).ToList();
-                var at = siblings.IndexOf(rule);
-                rule.CanMoveUp = at > 0; rule.CanMoveDown = at >= 0 && at < siblings.Count - 1;
+                siblings[i].CanMoveUp = i > 0;
+                siblings[i].CanMoveDown = i + 1 < siblings.Length;
             }
-            else
-            {
-                var at = units.FindIndex(u => u.Count == 1 && ReferenceEquals(u[0], rule) && u[0].FolderId is null);
-                bool Movable(int index) => index >= 0 && index < units.Count && (units[index][0].FolderId is not null || RuleGroup(units[index][0]) == RuleGroup(rule));
-                rule.CanMoveUp = Movable(at - 1); rule.CanMoveDown = Movable(at + 1);
-            }
+        }
+        for (var i = 0; i < units.Count; i++)
+        {
+            var rule = units[i][0];
+            if (rule.FolderId is { } folder) { folderPositions.TryAdd(folder, i); continue; }
+            bool Movable(int index) => index >= 0 && index < units.Count &&
+                (units[index][0].FolderId is not null || RuleGroup(units[index][0]) == RuleGroup(rule));
+            rule.CanMoveUp = Movable(i - 1); rule.CanMoveDown = Movable(i + 1);
         }
         var search = RuleSearch.Trim();
         bool Match(RoutingRule r) => search.Length == 0 || r.Name.Contains(search, StringComparison.OrdinalIgnoreCase) || r.Description.Contains(search, StringComparison.OrdinalIgnoreCase);
@@ -91,16 +96,16 @@ public sealed partial class MainViewModel
             foreach (var id in folderRows.Keys.Where(id => !folders.ContainsKey(id)).ToArray()) folderRows.Remove(id);
             FolderRow Row(RuleFolder folder, List<RoutingRule> kids)
             {
-                if (!folderRows.TryGetValue(folder.Id, out var row)) folderRows[folder.Id] = row = new(folder);
+                if (!folderRows.TryGetValue(folder.Id, out var row) || !ReferenceEquals(row.Folder, folder)) folderRows[folder.Id] = row = new(folder);
                 var routes = kids.GroupBy(k => k.Target).Select(g => RouteChoice.NameOf(g.Key) + " " + g.Count());
                 row.Detail = kids.Count == 0 ? T("пустая — нажмите «+», чтобы добавить правило", "empty — press + to add a rule")
                     : RulesWord(kids.Count) + " · " + string.Join(" · ", routes);
-                var at = units.FindIndex(u => u[0].FolderId == folder.Id);
+                var at = folderPositions.GetValueOrDefault(folder.Id, -1);
                 row.CanMoveUp = at > 0; row.CanMoveDown = at >= 0 && at < units.Count - 1;
                 return row;
             }
             // Empty folders first, so a new folder is visible straight away.
-            foreach (var folder in ActiveProfile.Folders.Where(f => ActiveProfile.Rules.All(r => r.FolderId != f.Id)))
+            foreach (var folder in ActiveProfile.Folders.Where(f => !children.Contains(f.Id)))
                 if (search.Length == 0 || folder.Name.Contains(search, StringComparison.OrdinalIgnoreCase)) items.Add(Row(folder, []));
             var emitted = new HashSet<string>();
             foreach (var rule in ordered)
@@ -108,7 +113,7 @@ public sealed partial class MainViewModel
                 if (rule.FolderId is { } id && folders.TryGetValue(id, out var folder))
                 {
                     if (!emitted.Add(id)) continue;
-                    var kids = ordered.Where(r => r.FolderId == id).ToList();
+                    var kids = children[id].ToList();
                     var shown = kids.Where(Match).ToList();
                     if (search.Length > 0 && shown.Count == 0 && !folder.Name.Contains(search, StringComparison.OrdinalIgnoreCase)) continue;
                     items.Add(Row(folder, kids));
@@ -120,15 +125,8 @@ public sealed partial class MainViewModel
                 if (Match(rule)) items.Add(rule);
             }
         }
-        // Move rows in place instead of rebuilding the list, so a reorder keeps the scroll position.
-        for (var i = 0; i < items.Count; i++)
-        {
-            if (i < VisibleRules.Count && ReferenceEquals(VisibleRules[i], items[i])) continue;
-            var existing = VisibleRules.IndexOf(items[i]);
-            if (existing >= 0) VisibleRules.Move(existing, i); else VisibleRules.Insert(i, items[i]);
-        }
-        while (VisibleRules.Count > items.Count) VisibleRules.RemoveAt(VisibleRules.Count - 1);
-        Notify(nameof(RuleCount)); Notify(nameof(NoRules));
+        visibleRules.Reconcile(items);
+        Notify(nameof(RuleCount)); Notify(nameof(NoRules)); Notify(nameof(NoRuleMatches));
     }
     private string RulesWord(int n) => I18n.English ? n + (n == 1 ? " rule" : " rules")
         : n + (n % 10 == 1 && n % 100 != 11 ? " правило" : n % 10 is >= 2 and <= 4 && n % 100 is < 12 or > 14 ? " правила" : " правил");
@@ -180,7 +178,14 @@ public sealed partial class MainViewModel
         CompactFolders(); RulesChanged();
     }
     /// <summary>Puts a rule into a folder (at its end) or, with null, takes it out to just below the folder.</summary>
-    internal void MoveToFolder(RoutingRule rule, RuleFolder? folder)
+    internal void MoveToFolder(RoutingRule rule, RuleFolder? folder) => MoveToFolder([rule], folder);
+    internal void MoveToFolder(IEnumerable<RoutingRule> rules, RuleFolder? folder)
+    {
+        foreach (var rule in rules) MoveOne(rule, folder);
+        if (folder is not null) folder.Collapsed = false;
+        CompactFolders(); RulesChanged();
+    }
+    private void MoveOne(RoutingRule rule, RuleFolder? folder)
     {
         if (!ActiveProfile.Rules.Contains(rule) || rule.FolderId == folder?.Id) return;
         var previous = FolderOf(rule);
@@ -194,8 +199,6 @@ public sealed partial class MainViewModel
             if (from > to) to++;
             if (from != to) ActiveProfile.Rules.Move(from, to);
         }
-        if (folder is not null) folder.Collapsed = false;
-        CompactFolders(); RulesChanged();
     }
     internal RuleFolder CreateFolder(string name, string color, string icon, IEnumerable<RoutingRule>? rules = null)
     {

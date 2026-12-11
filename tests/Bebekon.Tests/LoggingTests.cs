@@ -6,6 +6,53 @@ namespace Bebekon.Tests;
 public class LoggingTests
 {
     [Fact]
+    public void ImportBetweenInstancesIsProtectedAndReadOnce()
+    {
+        var folder = Directory.CreateTempSubdirectory("bebekon-handoff-");
+        try
+        {
+            var store = new StateStore(folder.FullName);
+            const string link = "bebekon://add/https://fixture.invalid/sample-link";
+            store.SavePendingImport(link);
+            Assert.DoesNotContain("sample-link", File.ReadAllText(Assert.Single(Directory.GetFiles(folder.FullName))));
+            Assert.Equal(link, store.TakePendingImport());
+            Assert.Null(store.TakePendingImport());
+            Assert.Empty(Directory.GetFiles(folder.FullName));
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"uploadTotal\":null,\"downloadTotal\":32}")]
+    [InlineData("{\"uploadTotal\":-1,\"downloadTotal\":0}")]
+    [InlineData("{\"uploadTotal\":2.5,\"downloadTotal\":0}")]
+    public void BrokenTrafficSnapshotDoesNotThrow(string json)
+    {
+        using var data = System.Text.Json.JsonDocument.Parse(json);
+        Assert.False(CoreTraffic.TryReadTotals(data.RootElement, out _, out _));
+    }
+
+    [Fact]
+    public void RedactsProviderLinksAndQuotedFields()
+    {
+        var line = SafeLog.Redact("""tuic://private-value bebekon://private-value Authorization: Bearer private-value "password":"two words" privateKey=private-value""");
+        Assert.DoesNotContain("private-value", line);
+        Assert.DoesNotContain("two words", line);
+    }
+    [Fact]
+    public void LogTailIncludesBothSourcesInTimeOrder()
+    {
+        var folder = Directory.CreateTempSubdirectory("bebekon-logs-");
+        try
+        {
+            File.WriteAllLines(Path.Combine(folder.FullName, "core.log"), ["01 core", "03 core"]);
+            File.WriteAllLines(Path.Combine(folder.FullName, "service.log"), ["02 service", "04 service"]);
+            Assert.Equal(["02 service", "03 core", "04 service"], SafeLog.Recent(folder.FullName, 3).Split(Environment.NewLine));
+        }
+        finally { folder.Delete(true); }
+    }
+    [Fact]
     public async Task ParallelLoggerInstancesSerializeWritesToOneFile()
     {
         var root = Path.Combine(Path.GetTempPath(), "BebekonTests", Guid.NewGuid().ToString("N"));

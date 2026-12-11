@@ -320,7 +320,7 @@ public static class ConfigGenerator
     /// At most 64 are measured, in the caller's order (the app passes the fastest known first).
     /// </summary>
     public static List<Server> AutoServers(ConnectSpec spec) => spec.Settings.AutoServer && spec.AutoServers is { } servers
-        ? servers.Prepend(spec.Server).Where(AutoEligible).DistinctBy(n => n.Id).Take(64).ToList() : [];
+        ? servers.Where(AutoEligible).OrderByDescending(n => n.Id == spec.Server.Id).DistinctBy(n => n.Id).Take(64).ToList() : [];
     public static bool AutoEligible(Server n) => n.Supported && n.Type != "trusttunnel" && n.Transport != "xhttp";
     private static string? UnavailableTag(RoutingRule rule) =>
         rule.UnavailableRoute == RouteTarget.Direct && rule.Allows(RouteTarget.Direct) ? "direct" : null;

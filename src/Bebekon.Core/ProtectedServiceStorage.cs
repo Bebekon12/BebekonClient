@@ -29,6 +29,9 @@ public static class ProtectedServiceStorage
             ValidateItem(item);
     }
 
+    public static bool IsZapretPackage(string name) => name.StartsWith("zapret.pkg-", StringComparison.Ordinal) &&
+        name.Length == "zapret.pkg-".Length + 32 && Guid.TryParseExact(name["zapret.pkg-".Length..], "N", out _);
+
     // Yield each directory for the ACL check before descending into it.
     internal static IEnumerable<FileSystemInfo> EnumerateEntries(DirectoryInfo directory, int depth = 0)
     {
@@ -37,8 +40,8 @@ public static class ProtectedServiceStorage
             if ((item.Attributes & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidOperationException("Unexpected entries in service storage. Reinstall into protected storage.");
             if (item is DirectoryInfo && !(depth switch {
-                0 => item.Name.ToLowerInvariant() is "zapret" or "zapret.new" or "zapret.old",
-                1 => item.Name.ToLowerInvariant() is "bin" or "lists" or "profiles",
+                0 => item.Name.ToLowerInvariant() is "zapret" or "zapret.new" or "zapret.old" || IsZapretPackage(item.Name),
+                1 => item.Name.ToLowerInvariant() is "bin" or "lists" or "profiles" or "lua",
                 _ => false
             }))
                 throw new InvalidOperationException("Unexpected directory in service storage: " + item.Name);

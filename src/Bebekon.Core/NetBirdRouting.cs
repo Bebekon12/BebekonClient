@@ -11,7 +11,29 @@ public sealed class NetBirdPolicyChange
 {
     private string? candidate, requested;
 
-    public void Reset() { candidate = null; requested = null; }
+    private long? since;
+    private long? lastAutomaticChange;
+
+    public void Reset() { candidate = null; requested = null; since = null; }
+
+    /// <summary>Peer reconnects and partial CLI replies are common during Wi-Fi changes.
+    /// Wait for stable policy, but allow a confirmed loss of a required route to fail closed.</summary>
+    public bool ShouldApplyStable(string? installed, string observed, bool usesRoutes, bool lostAdapter, long nowMs)
+    {
+        if (installed is null || installed == observed) { Reset(); return false; }
+        if (candidate != observed || since is null)
+        {
+            candidate = observed; requested = null; since = nowMs;
+            return false;
+        }
+        var urgent = lostAdapter;
+        var settleMs = urgent ? 8_000 : usesRoutes ? 30_000 : 90_000;
+        if (nowMs - since < settleMs || requested == observed) return false;
+        if (!urgent && lastAutomaticChange is { } last && nowMs - last < (usesRoutes ? 90_000 : 300_000)) return false;
+        lastAutomaticChange = nowMs;
+        requested = observed;
+        return true;
+    }
 
     public bool ShouldApply(string? installed, string observed)
     {
@@ -31,12 +53,22 @@ public sealed record NetBirdDnsZone(string Domain, bool IncludesSubdomains, stri
 
 public sealed record NetBirdRouting(string InterfaceName, int? IPv4Index, int? IPv6Index, string? DefaultResolver, IReadOnlyList<NetBirdDnsZone> Zones)
 {
+    // The presence indicator and optional corporate DNS alone must not tear down
+    // an unrelated VPN. DNS mode is chosen on the next explicit connection.
+    public static bool RequiresLivePolicy(ConnectSpec spec) => spec.UseNetBirdIntegration &&
+        (spec.Profile.UsesNetBird || spec.Settings.TunnelMode == TunnelMode.Tun && spec.Settings.KillSwitch);
+
     public static string PolicyKey(ConnectSpec spec, string? peer, IEnumerable<string>? hosts, NetBirdRouting? routing)
     {
+        var bindAdapter = RequiresLivePolicy(spec);
         var policy = JsonSerializer.SerializeToUtf8Bytes(new {
-            Peer = routing is null ? null : peer,
+            // Without rules the adapter only selects native vs captured DNS. A new
+            // interface index or peer IP is irrelevant unless WFP also binds it.
+            NativeDns = routing is not null && spec.Settings.TunnelMode == TunnelMode.Tun,
+            Peer = routing is null || !bindAdapter ? null : peer,
             Hosts = spec.Settings.TunnelMode == TunnelMode.Tun ? NetBirdClient.NormalizeControlHosts(hosts) : [],
-            Adapter = routing?.InterfaceName, IPv4 = routing?.IPv4Index, IPv6 = routing?.IPv6Index,
+            Adapter = bindAdapter ? routing?.InterfaceName : null,
+            IPv4 = bindAdapter ? routing?.IPv4Index : null, IPv6 = bindAdapter ? routing?.IPv6Index : null,
             Resolver = spec.Profile.UsesNetBird ? routing?.DefaultResolver : null,
             Zones = spec.Profile.UsesNetBird ? routing?.Zones.OrderBy(z => z.Domain, StringComparer.Ordinal)
                 .ThenBy(z => z.IncludesSubdomains).ToArray() : null
@@ -56,7 +88,7 @@ public sealed record NetBirdRouting(string InterfaceName, int? IPv4Index, int? I
 
     internal NetBirdDnsZone? ZoneFor(string host) => Zones.FirstOrDefault(zone => zone.Matches(host));
 
-    public static async Task<NetBirdRouting?> DiscoverAsync(string? peerAddress, CancellationToken ct)
+    public static async Task<NetBirdRouting?> DiscoverAsync(string? peerAddress, CancellationToken ct, bool includeZones = true)
     {
         if (!OperatingSystem.IsWindows() || !IPAddress.TryParse(peerAddress, out var peer) ||
             IPAddress.IsLoopback(peer) || peer.Equals(IPAddress.Any) || peer.Equals(IPAddress.IPv6Any)) return null;
@@ -74,6 +106,7 @@ public sealed record NetBirdRouting(string InterfaceName, int? IPv4Index, int? I
         bool OnNetBird(IPAddress ip) => WindowsRoutes.BestInterfaceIndex(ip) is { } index &&
             (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? index == v4 : index == v6);
 
+        if (!includeZones) return new(adapter.Name, v4, v6, null, []);
         var primary = properties.DnsAddresses.FirstOrDefault(OnNetBird)?.ToString();
         IReadOnlyList<NetBirdDnsZone> zones = [];
         var powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");

@@ -44,6 +44,27 @@ public sealed class ZapretTests
     }
 
     [Fact]
+    public void SecondEngineAcceptsProtectedLuaAndListPathsWithSpaces()
+    {
+        var bin = @"C:\ProgramData\Bebekon VPN\zapret\bin";
+        const string args = "--wf-udp-out=443,%GameFilterUDP% --lua-init=@\"%LUA%blobs.lua\" --hostlist=\"%LISTS%sites.txt\" --lua-desync=fake:repeats=3";
+        var profile = Zapret.Parse("general.bat", "start \"test\" /min \"%BIN%winws2.exe\" " + args, bin, Lists);
+        Assert.Equal("winws2.exe", profile.Executable);
+        Assert.Contains(@"--lua-init=@C:\ProgramData\Bebekon VPN\zapret\lua\blobs.lua", profile.Arguments);
+        Assert.Contains("--wf-udp-out=443,12",profile.Arguments);
+        Assert.Contains("--hostlist="+Lists+@"\sites.txt",profile.Arguments);
+    }
+
+    [Theory]
+    [InlineData("--lua-init=@%LUA%..\\outside.lua")]
+    [InlineData("--lua-init=@C:\\untrusted.lua")]
+    [InlineData("--lua-init=loadfile('elsewhere')")]
+    [InlineData("--blob=test:@outside.bin")]
+    [InlineData("--hostlist=%LISTS%..\\outside.txt")]
+    public void SecondEngineRejectsExternalFilesAndInlineCommands(string argument)
+        => Assert.Throws<UserError>(() => Zapret.Parse("general.bat", "start \"test\" \"%BIN%winws2.exe\" --wf-udp-out=443 " + argument, Bin, Lists));
+
+    [Fact]
     public void DescribesStrategiesInPlainWords()
     {
         Assert.Equal("разрезание с подменой начала (seqovl)", Zapret.Describe(["--filter-tcp=443", "--hostlist=x\\list-google.txt", "--dpi-desync=multisplit", "--dpi-desync-split-seqovl=681"]));

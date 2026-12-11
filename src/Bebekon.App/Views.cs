@@ -13,19 +13,55 @@ public partial class HomeView : UserControl
         InitializeComponent(); Loaded += (_, _) => { vm = DataContext as MainViewModel; if (vm is not null) vm.PropertyChanged += OnState; owner = Window.GetWindow(this); if (owner is not null) owner.StateChanged += OwnerStateChanged; ThemeManager.Changed += UpdateGlow; Dialogs.ModalStateChanged += UpdateGlow; UpdateGlow(); };
         Unloaded += (_, _) => { if (vm is not null) vm.PropertyChanged -= OnState; if (owner is not null) owner.StateChanged -= OwnerStateChanged; ThemeManager.Changed -= UpdateGlow; Dialogs.ModalStateChanged -= UpdateGlow; vm = null; owner = null; StopMotion(); };
         IsVisibleChanged += (_, _) => UpdateGlow();
+        HomeScroll.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(OnHomeScroll));
+    }
+    private void OnHomeBringIntoView(object sender, RequestBringIntoViewEventArgs e)
+    {
+        if (sender is not ListBoxItem row || !ReferenceEquals(row.Content, HomeOverview)) return;
+        // The entire dashboard is the first virtualized item. WPF brings that item
+        // into view when focus moves inside a toolbar, which can jump a full screen.
+        if (ReferenceEquals(e.TargetObject, row) || ReferenceEquals(e.TargetObject, HomeOverview))
+        {
+            e.Handled = true;
+            return;
+        }
+        if (e.TargetObject is FrameworkElement field && field.IsVisible && HomeScroll.IsAncestorOf(field))
+        {
+            var top = field.TranslatePoint(default, HomeScroll).Y;
+            if (top >= 0 && top + field.ActualHeight <= HomeScroll.ActualHeight) e.Handled = true;
+        }
+    }
+    private bool heroInView = true;
+    private void OnHomeScroll(object sender, ScrollChangedEventArgs e)
+    {
+        if (e.OriginalSource is not ScrollViewer scroll || scroll.TemplatedParent != HomeScroll) return;
+        var visible = e.VerticalOffset < Hero.ActualHeight;
+        if (visible == heroInView) return;
+        heroInView = visible;
+        UpdateGlow();
     }
     private void OnState(object? sender, System.ComponentModel.PropertyChangedEventArgs e) { if (e.PropertyName is nameof(MainViewModel.Connected) or nameof(MainViewModel.ConnectionBusy) or nameof(MainViewModel.UpdateOverlayOpen)) UpdateGlow(); }
     private void OwnerStateChanged(object? sender, EventArgs e) => UpdateGlow();
-    private void StopMotion() { PowerHalo.BeginAnimation(OpacityProperty, null); ConnectRingRotation.BeginAnimation(RotateTransform.AngleProperty, null); Orbit.BeginAnimation(RotateTransform.AngleProperty, null); SpeedShift.BeginAnimation(TranslateTransform.XProperty, null); }
+    private void StopMotion() { HeroMascot.SetRunning(false); PowerHalo.BeginAnimation(OpacityProperty, null); ConnectRingRotation.BeginAnimation(RotateTransform.AngleProperty, null); Orbit.BeginAnimation(RotateTransform.AngleProperty, null); SpeedShift.BeginAnimation(TranslateTransform.XProperty, null); }
+    private static System.Windows.Media.Animation.DoubleAnimation Loop(double from, double to, double seconds, bool reverse = false)
+    {
+        var animation = new System.Windows.Media.Animation.DoubleAnimation(from, to, TimeSpan.FromSeconds(seconds))
+        { AutoReverse = reverse, RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever };
+        System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(animation, 30);
+        return animation;
+    }
     private void UpdateGlow()
     {
         StopMotion(); PowerHalo.Visibility = ThemeManager.Glow ? Visibility.Visible : Visibility.Hidden;
-        HeroMap.AnimationEnabled = IsVisible && owner?.WindowState != WindowState.Minimized && !Dialogs.ModalOpen && vm?.UpdateOverlayOpen != true && Motion.Enabled;
-        if (!IsVisible || owner?.WindowState == WindowState.Minimized || Dialogs.ModalOpen || vm?.UpdateOverlayOpen == true || !Motion.Enabled) return;
-        if (ThemeManager.Glow && vm?.Connected == true) PowerHalo.BeginAnimation(OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(.12, .24, TimeSpan.FromSeconds(2.8)) { AutoReverse = true, RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever });
-        if (vm?.Connected == true) SpeedShift.BeginAnimation(TranslateTransform.XProperty, new System.Windows.Media.Animation.DoubleAnimation(0, 12, TimeSpan.FromSeconds(2.8)) { AutoReverse = true, RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever });
-        if (vm?.Connected == true) ConnectRingRotation.BeginAnimation(RotateTransform.AngleProperty, new System.Windows.Media.Animation.DoubleAnimation(0, 360, TimeSpan.FromSeconds(7)) { RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever });
-        if (vm?.ConnectionBusy == true) Orbit.BeginAnimation(RotateTransform.AngleProperty, new System.Windows.Media.Animation.DoubleAnimation(0, 360, TimeSpan.FromSeconds(1.7)) { RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever });
+        var animate = IsLoaded && IsVisible && heroInView && owner?.WindowState != WindowState.Minimized &&
+            !Dialogs.ModalOpen && vm?.UpdateOverlayOpen != true && Motion.Enabled;
+        HeroMap.AnimationEnabled = animate;
+        if (!animate) return;
+        HeroMascot.SetRunning(true);
+        if (ThemeManager.Glow && vm?.Connected == true) PowerHalo.BeginAnimation(OpacityProperty, Loop(.12, .24, 2.8, true));
+        if (vm?.Connected == true) SpeedShift.BeginAnimation(TranslateTransform.XProperty, Loop(0, 12, 2.8, true));
+        if (vm?.Connected == true) ConnectRingRotation.BeginAnimation(RotateTransform.AngleProperty, Loop(0, 360, 7));
+        if (vm?.ConnectionBusy == true) Orbit.BeginAnimation(RotateTransform.AngleProperty, Loop(0, 360, 1.7));
     }
 }
 public sealed class LatencyBrushConverter : IValueConverter
@@ -49,9 +85,12 @@ public partial class ServersView : UserControl
     public static readonly DependencyProperty ToolbarOnlyProperty = DependencyProperty.Register(nameof(ToolbarOnly), typeof(bool), typeof(ServersView), new PropertyMetadata(false));
     public bool Embedded { get => (bool)GetValue(EmbeddedProperty); set => SetValue(EmbeddedProperty, value); }
     public bool ToolbarOnly { get => (bool)GetValue(ToolbarOnlyProperty); set => SetValue(ToolbarOnlyProperty, value); }
+    public static readonly DependencyProperty IsCompactProperty = DependencyProperty.Register(nameof(IsCompact), typeof(bool), typeof(ServersView));
+    public bool IsCompact { get => (bool)GetValue(IsCompactProperty); private set => SetValue(IsCompactProperty, value); }
     public ServersView()
     {
         InitializeComponent();
+        SizeChanged += (_, e) => IsCompact = e.NewSize.Width < 795;
     }
 }
 public partial class SubscriptionsView : UserControl { public SubscriptionsView() => InitializeComponent(); }
@@ -90,6 +129,7 @@ public partial class SettingsView : UserControl
             row.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
             if (visible) { Motion.Reveal(row, Math.Min(count * 25, 100)); count++; }
         }
+        SettingsScroll?.ScrollToTop();
         NoSettingsFound.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 }
@@ -109,7 +149,7 @@ public partial class RulesView : UserControl
         void Item(string header, string icon, RuleFolder? folder)
         {
             var item = new MenuItem { Header = header, Icon = new IconView { Icon = icon, Width = 14, Height = 14 } };
-            item.Click += (_, _) => { foreach (var rule in SelectedRules()) vm.MoveToFolder(rule, folder); };
+            item.Click += (_, _) => { vm.MoveToFolder(SelectedRules(), folder); };
             MoveMenu.Items.Add(item);
         }
         foreach (var folder in vm.Folders) Item(folder.Name, folder.Icon, folder);

@@ -118,7 +118,7 @@ public static class SubscriptionLoader
         if (source.StartsWith("tt://", StringComparison.OrdinalIgnoreCase) && !source.Contains('\n') && TrustTunnelParser.SubscriptionUrl(source) is { } subscriptionUrl)
             return await LoadAsync(subscriptionUrl, ct, depth + 1, capture);
         if (!source.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !source.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            return VlessParser.ParseSubscription(source);
+            return await Task.Run(() => VlessParser.ParseSubscription(source), ct).ConfigureAwait(false);
         if (!Uri.TryCreate(source, UriKind.Absolute, out var uri)) throw new UserError("Укажите URL подписки HTTP/HTTPS.");
         if (uri.Scheme != "https" && !uri.IsLoopback) throw new UserError("Для подписки требуется HTTPS: HTTP раскрывает секретную ссылку и позволяет подменить VPN-серверы.");
         string? authorization = null;
@@ -144,12 +144,12 @@ public static class SubscriptionLoader
             if (uri.Scheme == "https" || uri.IsLoopback)
             {
                 request.Headers.Add("x-hwid", SubscriptionDeviceIdentity.Get());
-                request.Headers.Add("x-device-os", "Windows");
+                request.Headers.Add("x-device-os", OperatingSystem.IsLinux() ? "Linux" : "Windows");
                 request.Headers.Add("x-ver-os", Environment.OSVersion.Version.ToString());
             }
             request.Headers.Accept.ParseAdd("text/yaml, application/yaml, application/json, text/plain, */*");
             // Never redirect secret subscription paths to another server.
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
             bool HeaderFlag(string key) => response.Headers.TryGetValues(key, out var values) && values.Any(value => value.Equals("true", StringComparison.OrdinalIgnoreCase) || value == "1");
             if (HeaderFlag("x-hwid-max-devices-reached") || HeaderFlag("x-hwid-limit"))
                 throw new UserError("Достигнут лимит устройств подписки. Удалите старое устройство в кабинете провайдера или обратитесь в поддержку.");
@@ -169,7 +169,7 @@ public static class SubscriptionLoader
             }
             try
             {
-                var content = new UTF8Encoding(false, true).GetString(output.ToArray());
+                var content = new UTF8Encoding(false, true).GetString(output.GetBuffer(), 0, (int)output.Length);
                 var servers = content.Trim().StartsWith("tt://", StringComparison.OrdinalIgnoreCase) && !content.Trim().Contains('\n')
                     ? await LoadAsync(content, deadline.Token, depth + 1, null) : VlessParser.ParseSubscription(content);
                 if (servers.All(server => IPAddress.TryParse(server.Host, out var address) && (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any))))

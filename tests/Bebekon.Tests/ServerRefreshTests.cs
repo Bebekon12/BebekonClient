@@ -6,6 +6,30 @@ namespace Bebekon.Tests;
 public class ServerRefreshTests
 {
     [Fact]
+    public void RecycledNameCannotTakeTheSelectionOfAnExactMatchLaterInTheDownload()
+    {
+        var old = CoreTests.Node(); old.SubscriptionId = "a"; old.Id = "a:stable"; old.Favorite = true;
+        var inserted = CoreTests.Node(); inserted.Id = "inserted"; inserted.Host = "other.example";
+        var stable = CoreTests.Node(); stable.Id = "stable"; stable.Name = "New label";
+        var result = ServerRefresh.Merge("a", [old], [inserted, stable], old.Id);
+        Assert.Equal(["a:inserted", "a:stable"], result.Select(s => s.Id));
+        Assert.False(result[0].Favorite);
+        Assert.True(result[1].Favorite);
+    }
+
+    [Fact]
+    public void ReorderedAliasesAreMatchedByConnectionAndNameWithoutCopyingPendingChecks()
+    {
+        var old = CoreTests.Node(); old.SubscriptionId = "a"; old.Id = "first"; old.Name = "First"; old.Latency = "Queued";
+        var other = CoreTests.Node(); other.SubscriptionId = "a"; other.Id = "second"; other.Name = "Second";
+        var alias = CoreTests.Node(); alias.Id = "alias"; alias.Name = "New";
+        var first = CoreTests.Node(); first.Id = "renamed"; first.Name = "first";
+        var result = ServerRefresh.Merge("a", [old, other], [alias, first], old.Id);
+        Assert.Equal(["second", "first"], result.Select(s => s.Id));
+        Assert.NotEqual("Queued", first.Latency);
+    }
+
+    [Fact]
     public void RenameAndReorderPreserveSelectionFavoriteAndPing()
     {
         var first = CoreTests.Node(); first.SubscriptionId = "a"; first.Favorite = true; first.LatencyMs = 57; first.Latency = "57 мс";

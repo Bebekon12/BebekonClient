@@ -18,7 +18,9 @@ public sealed class ConnectionMap : FrameworkElement
     public static readonly DependencyProperty AnimationEnabledProperty = DependencyProperty.Register(nameof(AnimationEnabled), typeof(bool), typeof(ConnectionMap), new FrameworkPropertyMetadata(true, MotionChanged));
     public static readonly DependencyProperty LatencyProperty = DependencyProperty.Register(nameof(Latency), typeof(string), typeof(ConnectionMap), new FrameworkPropertyMetadata("", FrameworkPropertyMetadataOptions.AffectsRender));
     public static readonly DependencyProperty LatencyMsProperty = DependencyProperty.Register(nameof(LatencyMs), typeof(long?), typeof(ConnectionMap), new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender));
-    private static readonly DependencyProperty FlightProperty = DependencyProperty.Register("Flight", typeof(double), typeof(ConnectionMap), new FrameworkPropertyMetadata(0d, FrameworkPropertyMetadataOptions.AffectsRender));
+    // Animate only the marker. The country paths, caption and brushes stay in WPF's retained drawing.
+    private readonly MatrixTransform flight = new();
+    private PathGeometry? flightPath;
     public string ServerName { get => (string)GetValue(ServerNameProperty); set => SetValue(ServerNameProperty, value); }
     public GeoPoint? Origin { get => (GeoPoint?)GetValue(OriginProperty); set => SetValue(OriginProperty, value); }
     public GeoPoint? Destination { get => (GeoPoint?)GetValue(DestinationProperty); set => SetValue(DestinationProperty, value); }
@@ -36,15 +38,21 @@ public sealed class ConnectionMap : FrameworkElement
     public ConnectionMap()
     {
         IsHitTestVisible = false; ClipToBounds = true;
-        Loaded += (_, _) => UpdateMotion(); Unloaded += (_, _) => BeginAnimation(FlightProperty, null);
+        Loaded += (_, _) => UpdateMotion(); Unloaded += (_, _) => flight.BeginAnimation(MatrixTransform.MatrixProperty, null);
         IsVisibleChanged += (_, _) => UpdateMotion(); SizeChanged += (_, _) => { projected = null; InvalidateVisual(); };
     }
     private static void Changed(DependencyObject d, DependencyPropertyChangedEventArgs e) { var map = (ConnectionMap)d; map.projected = null; map.InvalidateVisual(); }
     private static void MotionChanged(DependencyObject d, DependencyPropertyChangedEventArgs e) { var map = (ConnectionMap)d; map.UpdateMotion(); map.InvalidateVisual(); }
     private void UpdateMotion()
     {
-        BeginAnimation(FlightProperty, null);
-        if (IsLoaded && IsVisible && Active && AnimationEnabled) BeginAnimation(FlightProperty, new DoubleAnimation(0, 1, TimeSpan.FromSeconds(2.8)) { RepeatBehavior = RepeatBehavior.Forever });
+        flight.BeginAnimation(MatrixTransform.MatrixProperty, null);
+        if (!IsLoaded || !IsVisible || !Active || !AnimationEnabled || flightPath is null) return;
+        var animation = new MatrixAnimationUsingPath
+        {
+            PathGeometry = flightPath, Duration = TimeSpan.FromSeconds(2.8), RepeatBehavior = RepeatBehavior.Forever
+        };
+        Timeline.SetDesiredFrameRate(animation, 30);
+        flight.BeginAnimation(MatrixTransform.MatrixProperty, animation);
     }
     private static Country[] Load()
     {
@@ -67,22 +75,31 @@ public sealed class ConnectionMap : FrameworkElement
         var route = MapLocation.Viewport(target, Origin);
         var scale = Math.Min(ActualWidth * .84 / route.LongitudeSpan, ActualHeight * .80 / route.LatitudeSpan);
         Point At(Point p) => new(MapLocation.LongitudeDelta(p.X - route.Longitude) * scale + ActualWidth * .5, (route.Latitude - p.Y) * scale + ActualHeight * .52);
+        var viewport = new Rect(-1, -1, ActualWidth + 2, ActualHeight + 2);
         projected = Countries.Select(c => {
             var shape = new StreamGeometry { FillRule = FillRule.EvenOdd };
             using (var path = shape.Open()) foreach (var ring in c.Rings) {
-                for (var i = 0; i < ring.Length; i++) { var point = At(ring[i]); if (i == 0 || Math.Abs(point.X - At(ring[i - 1]).X) > 180 * scale) path.BeginFigure(point, true, true); else path.LineTo(point, true, false); }
+                var previousX = 0d;
+                for (var i = 0; i < ring.Length; i++)
+                {
+                    var point = At(ring[i]);
+                    if (i == 0 || Math.Abs(point.X - previousX) > 180 * scale) path.BeginFigure(point, true, true);
+                    else path.LineTo(point, true, false);
+                    previousX = point.X;
+                }
             }
-            shape.Freeze(); return (c.Code, shape);
-        }).ToArray();
+            shape.Freeze(); return (c.Code, Shape: shape);
+        }).Where(c => viewport.IntersectsWith(c.Shape.Bounds)).ToArray();
         destination = target is null ? null : At(new(target.Longitude, target.Latitude));
         departure = Origin is null ? null : At(new(Origin.Longitude, Origin.Latitude));
-        beam = null;
+        beam = null; flightPath = null;
         if (destination is { } end && departure is { } start) {
             bend = new((start.X + end.X) / 2, Math.Max(18, Math.Min(start.Y, end.Y) - Math.Clamp(Math.Abs(start.X - end.X) * .2, 44, 78)));
             beam = new StreamGeometry(); using (var p = beam.Open()) { p.BeginFigure(start, false, false); p.QuadraticBezierTo(bend, end, true, false); } beam.Freeze();
+            flightPath = PathGeometry.CreateFromGeometry(beam); flightPath.Freeze();
         }
+        UpdateMotion();
     }
-    private Point BeamPoint(double t) { var s = departure!.Value; var e = destination!.Value; var u = 1 - t; return new(s.X * u * u + 2 * bend.X * u * t + e.X * t * t, s.Y * u * u + 2 * bend.Y * u * t + e.Y * t * t); }
     private static SolidColorBrush Brush(byte alpha, byte r = 28, byte g = 165, byte b = 255) { var brush = new SolidColorBrush(Color.FromArgb(alpha, r, g, b)); brush.Freeze(); return brush; }
     protected override void OnRender(DrawingContext dc)
     {
@@ -95,13 +112,19 @@ public sealed class ConnectionMap : FrameworkElement
             dc.DrawEllipse(Brush(55), null, origin, 22, 22);
             dc.DrawEllipse(Brush(250), new Pen(Brushes.White, 2), origin, 9, 9);
             dc.DrawEllipse(Brushes.White, null, origin, 3, 3);
-            var you = new FormattedText("Вы", CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, new Typeface("Segoe UI"), 11, Brushes.White, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+            var you = new FormattedText(I18n.T("Вы", "You"), CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, new Typeface("Segoe UI"), 11, Brushes.White, VisualTreeHelper.GetDpi(this).PixelsPerDip);
             dc.DrawText(you, new(origin.X - you.Width / 2, origin.Y + 14));
         }
         if (destination is not { } end) return;
-        if (Active && beam is not null && departure is { } start) {
+        if (Active && beam is not null) {
             dc.DrawGeometry(null, new Pen(Brush(20), 13), beam); dc.DrawGeometry(null, new Pen(Brush(50), 6), beam); dc.DrawGeometry(null, new Pen(Brush(240, 43, 184, 255), 1.8), beam);
-            if (AnimationEnabled) { var t = (double)GetValue(FlightProperty); var point = BeamPoint(t); dc.DrawEllipse(Brush(50), null, point, 12, 12); dc.DrawEllipse(Brushes.White, null, point, 3, 3); }
+            if (AnimationEnabled)
+            {
+                dc.PushTransform(flight);
+                dc.DrawEllipse(Brush(50), null, default, 12, 12);
+                dc.DrawEllipse(Brushes.White, null, default, 3, 3);
+                dc.Pop();
+            }
         }
         dc.DrawEllipse(Brush(50), null, end, 13, 13); dc.DrawEllipse(Brush(240), new Pen(Brushes.White, 1.5), end, 4, 4);
         var name = CountryInfo.Resolve(ServerName) is null && !string.IsNullOrEmpty(CountryCode) ? CountryInfo.CountryName(CountryCode, I18n.English) : CountryInfo.DisplayName(ServerName);

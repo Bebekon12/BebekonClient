@@ -6,10 +6,12 @@ namespace Bebekon.Core;
 /// <summary>A zapret (winws) profile: its file name, the validated arguments and a plain-language summary.</summary>
 public sealed record ZapretProfile(string Name, string[] Arguments, string Summary)
 {
+    public string Executable { get; init; } = "winws.exe";
     /// <summary>"fooling=ts" relies on TCP timestamps, which Windows has off by default.</summary>
     public bool NeedsTcpTimestamps => Arguments.Any(a => a.StartsWith("--dpi-desync-fooling=", StringComparison.Ordinal) && a.Contains("ts", StringComparison.Ordinal));
 }
-public sealed record ZapretStatus(bool Installed, bool Running, string? Profile, string? Error, string[]? Profiles = null, string[]? Summaries = null, DateTimeOffset? Imported = null);
+public sealed record ZapretStatus(bool Installed, bool Running, string? Profile, string? Error, string[]? Profiles = null,
+    string[]? Summaries = null, DateTimeOffset? Imported = null, bool Version2 = false);
 
 /// <summary>
 /// Reads flowseal/zapret-discord-youtube style general*.bat files without executing them. Only the
@@ -18,6 +20,54 @@ public sealed record ZapretStatus(bool Installed, bool Running, string? Profile,
 /// </summary>
 public static partial class Zapret
 {
+    /// <summary>Inspect profile declarations only. Both preflight and the administrator import
+    /// go through the same parser. No batch files or binaries are started by this code.</summary>
+    public static IEnumerable<(ZapretProfile Profile, string Text)> ReadProfiles(string folder)
+    {
+        if (!Path.IsPathFullyQualified(folder) || folder.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new UserError("Выберите локальную папку zapret.");
+        folder = Path.GetFullPath(folder);
+        var bin = Path.Combine(folder, "bin");
+        var lists = Path.Combine(folder, "lists");
+        var v2 = File.Exists(Path.Combine(bin, "winws2.exe"));
+        if (!Directory.Exists(lists) || !v2 && !File.Exists(Path.Combine(bin, "winws.exe")) ||
+            !File.Exists(Path.Combine(bin, "WinDivert.dll")) || !File.Exists(Path.Combine(bin, "WinDivert64.sys")))
+            throw new UserError("Проверьте папки bin, lists и файлы WinDivert в папке zapret.");
+        foreach (var part in new[] { folder, bin, lists, Path.Combine(folder, "lua"), Path.Combine(folder, "utils") })
+            if (Directory.Exists(part) && File.GetAttributes(part).HasFlag(FileAttributes.ReparsePoint))
+                throw new UserError("Выберите папку zapret без перенаправлений.");
+        static string ReadText(string path)
+        {
+            var file = new FileInfo(path);
+            if (!file.Exists || file.Attributes.HasFlag(FileAttributes.ReparsePoint) || file.Length > 512 * 1024)
+                throw new UserError("Недопустимый файл профиля zapret.");
+            return File.ReadAllText(path);
+        }
+        var modeFile = Path.Combine(folder, "utils", "youtube_ws.enabled");
+        var mode = v2 && File.Exists(modeFile) ? ReadText(modeFile).Split('\n').Select(l => l.Trim())
+            .FirstOrDefault(l => l.StartsWith("mode=", StringComparison.Ordinal))?[5..] ?? "disabled" : "ws-disorder";
+        string? service = null;
+        foreach (var file in Directory.EnumerateFiles(folder, "general*.bat"))
+        {
+            var name = Path.GetFileName(file);
+            if (!ProfileName().IsMatch(name)) continue;
+            string batch;
+            ZapretProfile parsed;
+            try
+            {
+                batch = ReadText(file);
+                if (v2 && batch.Contains("%YoutubeWS", StringComparison.OrdinalIgnoreCase))
+                    batch = ExpandYoutubeWs(batch, service ??= ReadText(Path.Combine(folder, "service.bat")), mode);
+                parsed = Parse(name, batch, bin, lists);
+                if (!File.Exists(Path.Combine(bin, parsed.Executable))) continue;
+                if (parsed.Arguments.Where(a => a.StartsWith("--lua-init=@", StringComparison.Ordinal))
+                    .Any(a => !File.Exists(a["--lua-init=@".Length..]))) continue;
+            }
+            catch (UserError) { continue; }
+            yield return (parsed, batch);
+        }
+    }
+
     public const string GameFilterOff = "12";
     [GeneratedRegex(@"^general(?: \([\w .-]+\))?\.bat$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     public static partial Regex ProfileName();
@@ -28,6 +78,8 @@ public static partial class Zapret
         if (!ProfileName().IsMatch(name)) throw new UserError("Неизвестный профиль zapret.");
         // Join "^" line continuations, then take everything after the winws.exe path on its start line.
         var text = Regex.Replace(batch.Replace("\r", ""), @"\^\s*\n", " ");
+        var v2 = Regex.Match(text, @"^[ \t]*start[ \t]+""[^""\n]*""[ \t]+(?:/min[ \t]+)?""%BIN%winws2\.exe""[ \t]+([^\n]+)", RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.CultureInvariant);
+        if (v2.Success) return ParseV2(name, v2.Groups[1].Value, binDirectory, listsDirectory);
         var line = text.Split('\n').FirstOrDefault(l => l.Contains("winws.exe\"", StringComparison.OrdinalIgnoreCase) && l.TrimStart().StartsWith("start ", StringComparison.OrdinalIgnoreCase))
             ?? throw new UserError($"В профиле {name} нет запуска winws.exe.");
         var tail = line[(line.IndexOf("winws.exe\"", StringComparison.OrdinalIgnoreCase) + "winws.exe\"".Length)..];

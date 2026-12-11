@@ -65,6 +65,18 @@ internal static class ConnectionChecks
         vm.SelectedServer!.Transport = "tcp";
         await FolderAsync(vm, service);
         await StabilityAsync(vm, service, subscription);
+        await vm.ConnectAsync();
+        var beforeRetry = service.Starts;
+        var transient = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        probeEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        blockedProbe = transient;
+        vm.IsWholePc = !vm.IsWholePc;
+        await probeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        transient.SetException(new TimeoutException("Synthetic slow DNS after route change."));
+        await Until(() => vm.Connected);
+        Require(service.Starts == beforeRetry + 1 && service.Running && !vm.ReconnectPending,
+            "A transient probe timeout must retry on the existing core");
+        await vm.DisconnectAsync();
     }
     /// <summary>A folder is only a wrapper: its rules reach the helper unchanged with their own routes.</summary>
     private static async Task FolderAsync(MainViewModel vm, FakeService service)
@@ -99,6 +111,7 @@ internal static class ConnectionChecks
 
         // The core exits on its own: reconnect without a click, with the refreshed address.
         service.Crash(); await Until(() => service.Starts == starts + 1 && vm.Connected, 15);
+        Require(!vm.ReconnectPending, "A completed reconnect cannot leave a pending retry");
         Require(service.Last?.Server.Host == "rotated.example", "Reconnect uses the refreshed server");
 
         // A settings restart that fails must not leave the VPN off.

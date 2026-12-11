@@ -6,6 +6,14 @@ namespace Bebekon.Tests;
 public class ProviderInfoTests
 {
     [Fact]
+    public void HugeUsageCountersCannotWrapAroundToPositiveRemainingTraffic()
+    {
+        var sub = new Subscription { Upload = long.MaxValue, Download = 50, Total = 100 };
+        Assert.Contains("Осталось 0 Б", sub.UsageLabel);
+        Assert.Contains("закончился", sub.Warning);
+    }
+
+    [Fact]
     public void UsageHeaderParsesInAnyOrderAndIgnoresJunk()
     {
         var info = new ProviderInfo(); info.ParseUsage("download=2147483648; foo=bar; upload=1073741824; total=10737418240; expire=1893456000; total=x");

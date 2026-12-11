@@ -27,4 +27,16 @@ public sealed record SubscriptionsPage(MainViewModel Main) : PageModel(Main);
 public sealed record SettingsPage(MainViewModel Main) : PageModel(Main);
 public sealed record ConnectionsPage(MainViewModel Main) : PageModel(Main);
 public sealed record ProtectionPage(MainViewModel Main) : PageModel(Main);
-public sealed record ServerRow(Server Left, Server? Right);
+// Rows are stable viewport slots. Sorting rebinds their contents without moving
+// ListBoxItems, losing keyboard focus or resetting the composite Home scroll view.
+public sealed class ServerRow(Server left, Server? right) : Observable
+{
+    public Server Left { get; private set; } = left;
+    public Server? Right { get; private set; } = right;
+
+    internal void Update(Server first, Server? second)
+    {
+        if (!ReferenceEquals(Left, first)) { Left = first; Notify(nameof(Left)); }
+        if (!ReferenceEquals(Right, second)) { Right = second; Notify(nameof(Right)); }
+    }
+}

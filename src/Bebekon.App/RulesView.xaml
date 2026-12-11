@@ -19,7 +19,7 @@
     <StackPanel Grid.Column="4"><TextBlock Text="{DynamicResource Unmatched}" Style="{StaticResource Eyebrow}" Margin="3,0,0,2"/><ComboBox ItemsSource="{Binding RouteChoices}" DisplayMemberPath="Label" SelectedValuePath="Target" SelectedValue="{Binding DefaultDirection}" AutomationProperties.Name="{DynamicResource DefaultDirection}"/></StackPanel>
    </Grid>
   </StackPanel>
-  <StackPanel Grid.Row="4" Margin="0,8,0,6"><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="168"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBox Tag="{DynamicResource SearchRules}" Text="{Binding RuleSearch, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource SearchBox}" Margin="0,0,8,0"/><ComboBox Grid.Column="1" SelectedIndex="{Binding RuleSortIndex}" AutomationProperties.Name="{DynamicResource ByPriority}"><ComboBoxItem Content="{DynamicResource NewestFirst}"/><ComboBoxItem Content="{DynamicResource ByPriority}"/></ComboBox>
+  <StackPanel Grid.Row="4" Margin="0,8,0,6"><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="168"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBox x:Name="RuleSearchBox" Tag="{DynamicResource SearchRules}" AutomationProperties.Name="{DynamicResource SearchRules}" Text="{Binding RuleSearch, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource SearchBox}" Margin="0,0,8,0"><TextBox.InputBindings><KeyBinding Key="Escape" Command="{Binding ClearRuleSearch}"/></TextBox.InputBindings></TextBox><ComboBox Grid.Column="1" SelectedIndex="{Binding RuleSortIndex}" AutomationProperties.Name="{DynamicResource ByPriority}"><ComboBoxItem Content="{DynamicResource NewestFirst}"/><ComboBoxItem Content="{DynamicResource ByPriority}"/></ComboBox>
     <Border x:Name="PriorityInfo" Grid.Column="2" Width="34" Height="34" Margin="6,0,0,0" CornerRadius="10" Background="{DynamicResource CardHover}" Focusable="True" AutomationProperties.Name="{Binding PriorityHelp}" ToolTipService.InitialShowDelay="100" ToolTipService.ShowDuration="60000" ToolTipService.Placement="Bottom">
      <Border.ToolTip><ToolTip MaxWidth="420"><TextBlock Text="{Binding PriorityHelp}" TextWrapping="Wrap" LineHeight="18"/></ToolTip></Border.ToolTip>
      <local:IconView Icon="Info" Width="17" Height="17" Foreground="{DynamicResource Accent}"/>
@@ -136,6 +136,10 @@
     </DataTemplate>
    </ListBox.Resources>
   </ListBox>
+  <StackPanel Grid.Row="5" Visibility="{Binding NoRuleMatches, Converter={StaticResource BoolVisibility}}" VerticalAlignment="Center" HorizontalAlignment="Center">
+   <TextBlock Text="{DynamicResource NothingFound}" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+   <Button Command="{Binding ClearRuleSearch}" Content="{DynamicResource ClearSearch}" Margin="0,8,0,0"/>
+  </StackPanel>
   <StackPanel Grid.Row="5" Visibility="{Binding NoRules}" VerticalAlignment="Center" HorizontalAlignment="Center"><local:IconView Icon="Rules" Width="32" Height="32" Foreground="{DynamicResource Muted}" Margin="0,0,0,6"/><TextBlock Text="{DynamicResource NoRules}" HorizontalAlignment="Center" FontSize="16"/><TextBlock Text="{Binding EmptyRulesDetail}" Style="{StaticResource Subtitle}" HorizontalAlignment="Center" Margin="0,6,0,0"/></StackPanel>
  </Grid>
 </UserControl>

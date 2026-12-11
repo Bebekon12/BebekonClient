@@ -25,7 +25,7 @@ public sealed partial class MainViewModel
             NetBirdSummary = "—";
             NetBirdPeer = null;
             NetBirdInterfaceInfo = "—";
-            Notify(); Notify(nameof(RouteChoices)); Notify(nameof(NetBirdAction));
+            Notify(); Notify(nameof(RouteChoices)); Notify(nameof(NetBirdAction)); Notify(nameof(NetBirdConnected));
             Save(); QueueApply();
             if (liveEnvironment) RefreshConnections.Execute(null);
         }
@@ -39,7 +39,7 @@ public sealed partial class MainViewModel
     private async Task ConnectNetBirdAsync()
     {
         if (netBirdConnecting) return;
-        netBirdConnecting = true; NetBirdSummary = T("Подключение", "Connecting");
+        netBirdConnecting = true; CommandManager.InvalidateRequerySuggested(); NetBirdSummary = T("Подключение", "Connecting");
         try
         {
             await NetBirdClient.ConnectAsync(url => Application.Current.Dispatcher.Invoke(() =>
@@ -51,7 +51,7 @@ public sealed partial class MainViewModel
             }), lifetime.Token);
             Banner = T("NetBird подключён", "NetBird connected");
         }
-        finally { netBirdConnecting = false; await ReadConnectionsAsync(lifetime.Token); }
+        finally { netBirdConnecting = false; CommandManager.InvalidateRequerySuggested(); await ReadConnectionsAsync(lifetime.Token); }
     }
     /// <summary>At start and on connect: bring NetBird up unless the user turned it off in this session.</summary>
     private async Task AutoConnectNetBirdAsync()
@@ -66,6 +66,7 @@ public sealed partial class MainViewModel
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (UserError e) { Banner = e.Message; }
     }
+    public bool NetBirdConnected => netBirdConnected;
     public string NetBirdAction => netBirdConnected ? T("Отключить NetBird", "Disconnect NetBird") : T("Подключить NetBird", "Connect NetBird");
     private string? netBirdPeer;
     public string? NetBirdPeer { get => netBirdPeer; private set => Set(ref netBirdPeer, value); }
@@ -173,7 +174,7 @@ public sealed partial class MainViewModel
             if (!NetBirdEnabled) return;
             if (netBirdConnected) { netBirdLeftOff = true; await NetBirdClient.SetConnectedAsync(false, lifetime.Token); await ReadConnectionsAsync(lifetime.Token); }
             else { netBirdLeftOff = false; await ConnectNetBirdAsync(); }
-        }, () => NetBirdEnabled && netBirdInstalled);
+        }, () => NetBirdEnabled && netBirdInstalled && !netBirdConnecting);
         CheckRoute = new Command(_ => Dialogs.RouteCheck(this));
         RefreshProtection = Async(_ => ReadProtectionAsync(lifetime.Token));
         TestWfp = Async(async _ => WfpResult = await TestWfpAsync(lifetime.Token));
@@ -247,7 +248,8 @@ public sealed partial class MainViewModel
         netBirdConnected = status.Connected;
         netBirdInstalled = status.Installed;
         NetBirdPeer = status.PeerAddress;
-        Notify(nameof(NetBirdAction));
+        Notify(nameof(NetBirdAction)); Notify(nameof(NetBirdConnected));
+        CommandManager.InvalidateRequerySuggested();
         NetBirdSummary = status.Connected ? T("Подключён", "Connected") :
             !status.Installed ? T("Не установлен", "Not installed") :
             status.State switch

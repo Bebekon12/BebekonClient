@@ -17,7 +17,7 @@ public sealed partial class MainViewModel : Observable, IDisposable
     private readonly Func<ConnectSpec, CancellationToken, Task>? testProbe;
     private readonly Func<Server, LatencyMode, bool, CancellationToken, Action?, Task<LatencyResult>>? testLatency;
     private readonly LatencyService latency = new(Path.Combine(AppContext.BaseDirectory, "core", "sing-box.exe"));
-    private readonly SafeLog log = new(Paths.Logs, "app");
+    private readonly SafeLog log;
     private readonly SemaphoreSlim connectionGate = new(1);
     private readonly CancellationTokenSource lifetime = new();
     private CancellationTokenSource? scan;
@@ -46,10 +46,13 @@ public sealed partial class MainViewModel : Observable, IDisposable
     private void AppearanceChanged(string name) { ThemeManager.Apply(Settings); Save(); Notify(name); }
     public bool IsTunMode { get => Settings.TunnelMode == TunnelMode.Tun; set => SetTunnelMode(value ? TunnelMode.Tun : TunnelMode.Proxy); }
     public bool IsProxyMode { get => Settings.TunnelMode == TunnelMode.Proxy; set => SetTunnelMode(value ? TunnelMode.Proxy : TunnelMode.Tun); }
-    public ObservableCollection<ServerRow> ServerRows { get; } = [];
+    private readonly RowCollection<ServerRow> serverRows = [];
+    public ObservableCollection<ServerRow> ServerRows => serverRows;
     /// <summary>Folder headers (<see cref="FolderRow"/>) and rules, in display order.</summary>
-    public ObservableCollection<object> VisibleRules { get; } = [];
-    public List<Preset> Presets { get; }
+    private readonly RowCollection<object> visibleRules = [];
+    public ObservableCollection<object> VisibleRules => visibleRules;
+    private List<Preset>? presets;
+    public List<Preset> Presets => presets ??= PresetCatalog.Load();
     private PageModel page;
     public PageModel Page { get => page; private set => Set(ref page, value); }
     private string pageName = "Home";
@@ -63,16 +66,36 @@ public sealed partial class MainViewModel : Observable, IDisposable
     private Server? selectedServer;
     /// <summary>Set while a subscription download replaces nodes; a rotated dial address alone must not restart a working tunnel.</summary>
     private bool replacingServers;
-    public Server? SelectedServer { get => selectedServer; set { Func<Server, string> key = replacingServers ? ServerRefresh.SessionKey : ServerRefresh.ConnectionKey; var changed = selectedServer?.Id != value?.Id || (selectedServer is not null && value is not null && key(selectedServer) != key(value)); if (Set(ref selectedServer, value)) { Data.SelectedServerId = value?.Id; Notify(nameof(ServerLabel)); Notify(nameof(SelectedCountry)); Save(); if (changed) { ResetMapDestination(); QueueApply(); } } } }
+    public Server? SelectedServer { get => selectedServer; set { Func<Server, string> key = replacingServers ? ServerRefresh.SessionKey : ServerRefresh.ConnectionKey; var changed = selectedServer?.Id != value?.Id || (selectedServer is not null && value is not null && key(selectedServer) != key(value)); if (Set(ref selectedServer, value)) { Data.SelectedServerId = value?.Id; Notify(nameof(ServerLabel)); Notify(nameof(ActiveNode)); Notify(nameof(SelectedCountry)); Notify(nameof(StatusDetail)); if (!replacingServers) Save(); if (changed) { ResetMapDestination(); QueueApply(); } } } }
     public string ServerLabel => AutoActive ? T("Авто", "Auto") + (ActiveAutoServer is { } active ? " · " + active.DisplayName : "") : SelectedServer?.DisplayName ?? T("Выберите сервер", "Choose a server");
     /// <summary>Visible servers urltest may use; the core takes the first one until it has measured them.</summary>
-    private bool AutoActive => Settings.AutoServer && DisplayServers.Count(ConfigGenerator.AutoEligible) >= 2;
+    private bool AutoActive => Settings.AutoServer && DisplayServers.Where(ConfigGenerator.AutoEligible).Skip(1).Any();
     /// <summary>Fastest known first, so a large subscription keeps its best 64 servers.</summary>
-    private List<Server> AutoPool => DisplayServers.Where(ConfigGenerator.AutoEligible).OrderBy(s => s.LatencyMs is >= 0 ? s.LatencyMs : long.MaxValue).ToList();
-    /// <summary>Order-independent identity of the auto pool; a changed pool needs a new core config.</summary>
-    private static string AutoKey(IEnumerable<Server>? servers) => string.Join("\n", (servers ?? []).Where(ConfigGenerator.AutoEligible).Select(ServerRefresh.SessionKey).Order(StringComparer.Ordinal));
+    private List<Server> AutoPool => DisplayServers.Where(ConfigGenerator.AutoEligible)
+        .OrderByDescending(s => s == SelectedServer).ThenBy(s => s.LatencyMs is >= 0 ? s.LatencyMs : long.MaxValue).Take(64).ToList();
+    // Check pool membership only after subscription edits, never on a ping or a search keystroke.
+    private void CheckServerPool()
+    {
+        if (!desiredConnected || spec is not { } current) return;
+        static bool Changed(IEnumerable<Server> running, IEnumerable<Server> proposed) =>
+            !running.OrderBy(s => s.Id, StringComparer.Ordinal).Select(s => (s.Id, ServerRefresh.SessionKey(s)))
+            .SequenceEqual(proposed.OrderBy(s => s.Id, StringComparer.Ordinal).Select(s => (s.Id, ServerRefresh.SessionKey(s))));
+        var pinned = current.Profile.VpnServerIds.ToHashSet(StringComparer.Ordinal);
+        if (pinned.Count > 0 && Changed(current.RuleServers ?? [], Data.Servers.Where(s => pinned.Contains(s.Id))) ||
+            Settings.AutoServer && current.AutoServers is { } pool && Changed(pool, AutoPool)) QueueApply();
+    }
     /// <summary>Maps the core's "auto-N" tag back through the list used for the running connection.</summary>
-    private Server? ActiveAutoServer => Connected && spec is { } current && traffic?.ActiveOutbound is { } tag && int.TryParse(tag.AsSpan(5), out var index) && ConfigGenerator.AutoServers(current) is { Count: >= 2 } list && index >= 0 && index < list.Count ? list[index] : null;
+    private Server? ActiveAutoServer
+    {
+        get
+        {
+            if (!Connected || spec is not { } current || traffic?.ActiveOutbound is not { } tag ||
+                !tag.StartsWith("auto-", StringComparison.Ordinal) || !int.TryParse(tag.AsSpan(5), out var index)) return null;
+            var pool = ConfigGenerator.AutoServers(current);
+            if (pool.Count < 2 || index < 0 || index >= pool.Count) return null;
+            return Data.Servers.FirstOrDefault(node => node.Id == pool[index].Id);
+        }
+    }
     public bool KillSwitchEnabled { get => Settings.KillSwitch; set { if (Settings.KillSwitch == value) return; Settings.KillSwitch = value; Notify(); Save(); QueueApply(); } }
     public bool TlsFragmentEnabled { get => Settings.TlsFragment; set { if (Settings.TlsFragment == value) return; Settings.TlsFragment = value; Notify(); Save(); QueueApply(); } }
     public bool AutoServerEnabled { get => Settings.AutoServer; set { if (Settings.AutoServer == value) return; Settings.AutoServer = value; Notify(); Notify(nameof(ServerLabel)); Save(); QueueApply(); if (value && !AutoActive) Banner = T("Для автовыбора нужно минимум два сервера VLESS, VMess, Trojan, Shadowsocks, Hysteria2 или TUIC.", "Auto needs at least two VLESS, VMess, Trojan, Shadowsocks, Hysteria2 or TUIC servers."); } }
@@ -81,17 +104,25 @@ public sealed partial class MainViewModel : Observable, IDisposable
     public bool IsWholePc { get => ActiveProfile.DefaultRoute == RouteTarget.Vpn; set { if (value) DefaultDirection = RouteTarget.Vpn; else if (IsWholePc) DefaultDirection = RouteTarget.Direct; } }
     public string ModeLabel => IsWholePc ? T("Весь ПК", "Entire PC") : T("По правилам", "By rules");
     private ConnectionState state;
-    public ConnectionState State { get => state; private set { if (Set(ref state, value)) { NotifyStatus(); CommandManager.InvalidateRequerySuggested(); } } }
+    public ConnectionState State { get => state; private set { if (Set(ref state, value)) { if (!Connected) ResetLive(); WakeAutoPing(); NotifyStatus(); CommandManager.InvalidateRequerySuggested(); } } }
     public bool Connected => State == ConnectionState.Connected;
     public bool ConnectionBusy => State is ConnectionState.Connecting or ConnectionState.Disconnecting;
     public string ConnectLabel => State switch { ConnectionState.Connecting => T("Отменить", "Cancel"), ConnectionState.Disconnecting => T("Отключаем…", "Disconnecting…"), ConnectionState.Connected => T("Отключить", "Disconnect"), _ => T("Подключить", "Connect") };
     public string StatusLabel => State switch { ConnectionState.Connected => T("Подключено", "Connected"), ConnectionState.Connecting => T("Подключение", "Connecting"), ConnectionState.Disconnecting => T("Отключение", "Disconnecting"), ConnectionState.Error => T("Ошибка подключения", "Connection error"), _ => T("Не подключено", "Not connected") };
     public string StatusDetail => Connected ? Settings.TunnelMode == TunnelMode.Proxy ? T("Выбранный трафик приложений с прокси идёт через VPN", "Selected traffic from proxy-aware applications uses VPN") : EmptyRulesDetail :
         Protection?.Filters > 0 ? T("Фильтры защиты WFP действуют", "WFP protection filters are active") :
-        T("VPN отключён", "VPN is disconnected");
+        State switch
+        {
+            ConnectionState.Connecting => T("Ожидаем ответа сервера", "Waiting for the server"),
+            ConnectionState.Disconnecting => T("Завершаем сеанс", "Ending the session"),
+            ConnectionState.Error => T("Проверьте интернет или выберите другой сервер", "Check your network or try another server"),
+            _ when SelectedServer is null => T("Добавьте подписку, чтобы начать", "Add a subscription to get started"),
+            _ => T("Готов к подключению", "Ready to connect")
+        };
     public string EmptyRulesDetail => T("Маршрут по умолчанию · ", "Default route · ") + RouteChoice.NameOf(DefaultDirection);
-    public string FooterLabel => Connected ? T("онлайн", "online") : T("офлайн", "offline");
+    public string FooterLabel => Connected ? T("онлайн", "online") : ConnectionBusy ? StatusLabel : T("офлайн", "offline");
     public string FooterMode => Connected ? (Settings.TunnelMode == TunnelMode.Tun ? "TUN" : T("Прокси", "Proxy")) + (livePing is null ? "" : " · " + livePing) : T("Нет подключения", "Disconnected");
+    public string MapHint => MapLocationEnabled ? T("Местоположение пока неизвестно", "Location unavailable") : T("Геолокация отключена", "Location off");
     private string vpnIp = "—";
     public string VpnIp { get => vpnIp; private set { if (Set(ref vpnIp, value)) Notify(nameof(PublicIpLabel)); } }
     public string PublicIpLabel => T("Публичный IP VPN", "VPN public IP") + (System.Net.IPAddress.TryParse(VpnIp, out var address) ? " · " + (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? "IPv4" : "IPv6") : "");
@@ -151,18 +182,29 @@ public sealed partial class MainViewModel : Observable, IDisposable
         set
         {
             if (value < 0 || value >= Settings.AutoPingChoices.Length || Settings.AutoPingSeconds == Settings.AutoPingChoices[value]) return;
-            Settings.AutoPingSeconds = Settings.AutoPingChoices[value]; Save(); Notify(); autoPingWake?.TrySetResult();
-            if (Settings.AutoPingSeconds == 0) { livePing = null; Notify(nameof(FooterMode)); }
+            Settings.AutoPingSeconds = Settings.AutoPingChoices[value]; Save(); Notify(); WakeAutoPing();
+            if (Settings.AutoPingSeconds == 0) ResetLive();
         }
     }
-    private TaskCompletionSource? autoPingWake;
+    private readonly SemaphoreSlim autoPingWake = new(0, 1);
+    private bool dashboardVisible = true;
+    internal void SetDashboardVisible(bool visible)
+    {
+        if (dashboardVisible == visible) return;
+        dashboardVisible = visible;
+        WakeAutoPing();
+    }
+    private void WakeAutoPing()
+    {
+        if (liveEnvironment && autoPingWake.CurrentCount == 0) autoPingWake.Release();
+    }
     private string? livePing;
     private int liveFailures;
     private readonly List<long> liveSamples = [];
     private HttpClient? liveClient;
     private ConnectSpec? liveSpec;
     /// <summary>The server the running tunnel actually uses: the auto-mode pick, else the selection.</summary>
-    private Server? ActiveNode => ActiveAutoServer ?? SelectedServer;
+    public Server? ActiveNode => ActiveAutoServer ?? SelectedServer;
     /// <summary>
     /// Keeps the current server's latency on screen. While connected it measures the running tunnel
     /// through its private probe port: no extra core, and the reused connection reports the round
@@ -171,27 +213,38 @@ public sealed partial class MainViewModel : Observable, IDisposable
     /// </summary>
     private async Task AutoPingAsync()
     {
-        var next = DateTimeOffset.MinValue;
+        long nextOfflineProbe = 0;
         try
         {
             while (!lifetime.IsCancellationRequested)
             {
-                autoPingWake = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                await Task.WhenAny(Task.Delay(1000, lifetime.Token), autoPingWake.Task);
-                lifetime.Token.ThrowIfCancellationRequested();
-                var interval = Settings.AutoPingSeconds;
-                if (interval <= 0) { ResetLive(); continue; }
+                // Consume any changes queued before the loop started (e.g. the initial Show).
+                autoPingWake.Wait(0);
+                var interval = Settings.AutoPingChoices.Contains(Settings.AutoPingSeconds) ? Settings.AutoPingSeconds : 0;
                 var connected = Connected && spec is not null;
-                if (!connected) ResetLive();
-                if (DateTimeOffset.UtcNow < next && !(connected && liveSpec is null)) continue;
-                next = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(connected ? interval : Math.Max(interval, 30));
+                if (interval <= 0 || !dashboardVisible || ConnectionBusy)
+                {
+                    if (!connected || interval <= 0) ResetLive();
+                    await autoPingWake.WaitAsync(lifetime.Token);
+                    continue;
+                }
+                var wait = TimeSpan.FromSeconds(connected ? interval : Math.Max(interval, 30));
                 try
                 {
                     if (connected) await MeasureLiveAsync();
-                    else if (State is ConnectionState.Disconnected or ConnectionState.Error && !Scanning && SelectedServer is { } node)
-                        await MeasureServerAsync(node, true, lifetime.Token);
+                    else if (!Scanning && SelectedServer is { } node)
+                    {
+                        if (Environment.TickCount64 >= nextOfflineProbe)
+                        {
+                            nextOfflineProbe = Environment.TickCount64 + (long)wait.TotalMilliseconds;
+                            await MeasureServerAsync(node, true, lifetime.Token);
+                        }
+                        else wait = TimeSpan.FromMilliseconds(Math.Max(1, nextOfflineProbe - Environment.TickCount64));
+                    }
                 }
-                catch (Exception e) when (e is not OperationCanceledException || !lifetime.IsCancellationRequested) { }
+                catch (Exception e) when (e is not OperationCanceledException || !lifetime.IsCancellationRequested)
+                { log.Write("Automatic ping failed: " + e.GetType().Name); }
+                await autoPingWake.WaitAsync(wait, lifetime.Token);
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
@@ -204,10 +257,11 @@ public sealed partial class MainViewModel : Observable, IDisposable
     }
     private async Task MeasureLiveAsync()
     {
-        if (spec is not { } current || !Connected) return;
+        if (spec is not { } current || !Connected || ActiveNode is not { } node) return;
         if (!ReferenceEquals(liveSpec, current)) { ResetLive(); liveClient = LatencyService.LiveClient(current); liveSpec = current; }
-        var ms = await LatencyService.LiveAsync(liveClient!, lifetime.Token);
-        if (!ReferenceEquals(liveSpec, spec) || !Connected || ActiveNode is not { } node) return;
+        var client = liveClient!;
+        var ms = await LatencyService.LiveAsync(client, lifetime.Token);
+        if (!ReferenceEquals(client, liveClient) || !ReferenceEquals(current, spec) || !Connected || !ReferenceEquals(ActiveNode, node)) return;
         string text;
         if (ms is { } value)
         {
@@ -230,8 +284,16 @@ public sealed partial class MainViewModel : Observable, IDisposable
     }
     private int latencyIndex = 1;
     public int LatencyIndex { get => latencyIndex; set { if (value is < 0 or > 3) return; if (Set(ref latencyIndex, value)) { latencyGeneration++; scan?.Cancel(); if (!Scanning) { scanTotal = scanCompleted = scanFailed = 0; NotifyScan(); } Settings.LatencyMode = (LatencyMode)value; Save(); foreach (var s in Data.Servers) { s.Latency = "—"; s.LatencyMs = null; } RefreshServers(); if (ScanOnOpen && PageName == "Servers") _ = ScanSafelyAsync(); } } }
-    private bool listMode = true;
-    public bool ListMode { get => listMode; set { if (Set(ref listMode, value)) { Notify(nameof(SecondColumn)); RefreshServers(); } } }
+    public bool ListMode
+    {
+        get => Settings.ServerListMode;
+        set
+        {
+            if (Settings.ServerListMode == value) return;
+            Settings.ServerListMode = value;
+            Notify(); Notify(nameof(SecondColumn)); RefreshServers(); Save();
+        }
+    }
     public GridLength SecondColumn => new(ListMode ? 0 : 1, GridUnitType.Star);
     private bool scanning;
     private int scanGeneration;
@@ -244,13 +306,25 @@ public sealed partial class MainViewModel : Observable, IDisposable
             scanStopped ? T("Остановлено", "Stopped") : T("Проверено", "Checked")) +
         $" {scanCompleted} / {scanTotal}" + (scanFailed == 0 ? "" : T($" · без ответа {scanFailed}", $" · unavailable {scanFailed}")) +
         (Scanning && scan?.IsCancellationRequested == false && (LatencyMode)LatencyIndex is (LatencyMode.HttpsGet or LatencyMode.HttpsHead) ? T(" · по два сервера", " · two at a time") : "");
-    private void NotifyScan() { Notify(nameof(ScanSummary)); Notify(nameof(ScanCompleted)); Notify(nameof(ScanTotal)); }
-    public bool Scanning { get => scanning; private set { if (Set(ref scanning, value)) CommandManager.InvalidateRequerySuggested(); } }
+    public string ScanCounter => scanTotal == 0 ? "" : $"{scanCompleted}/{scanTotal}";
+    public ICommand ScanAction => Scanning ? CancelPing : PingAll;
+    private void NotifyScan() { Notify(nameof(ScanCounter)); Notify(nameof(ScanSummary)); Notify(nameof(ScanCompleted)); Notify(nameof(ScanTotal)); }
+    public bool Scanning { get => scanning; private set { if (Set(ref scanning, value)) { Notify(nameof(ScanAction)); CommandManager.InvalidateRequerySuggested(); } } }
     public string CoreVersion => ConfigGenerator.CoreVersion;
-    public string ServerCount => DisplayServers.Count().ToString();
+    private int visibleServerCount;
+    private int matchedServerCount;
+    public string ServerCount => matchedServerCount == visibleServerCount ? visibleServerCount.ToString() : $"{matchedServerCount} / {visibleServerCount}";
+    public bool FavoritesOnly { get => favoritesOnly; set { if (Set(ref favoritesOnly, value)) RefreshServers(); } }
+    private bool favoritesOnly;
+    public bool HasServerFilter => FavoritesOnly || !string.IsNullOrWhiteSpace(ServerSearch);
+    public bool NoServerMatches => visibleServerCount > 0 && matchedServerCount == 0;
+    public bool AllServersHidden => visibleServerCount == 0 && Data.Servers.Count > 0;
+    public bool NoRuleMatches => !string.IsNullOrWhiteSpace(RuleSearch) && VisibleRules.Count == 0;
+    public ICommand ClearServerFilter { get; }
+    public ICommand ClearRuleSearch { get; }
     public string RuleCount => ActiveProfile.Rules.Count.ToString();
-    public Visibility NoServers => !DisplayServers.Any() ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility NoRules => ActiveProfile.Rules.Count == 0 && ActiveProfile.Folders.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility NoServers => Data.Servers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility NoRules => !NoRuleMatches && ActiveProfile.Rules.Count == 0 && ActiveProfile.Folders.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     public Visibility NoSubscriptions => Data.Subscriptions.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     public ICommand Navigate { get; }
     public ICommand CollapseSidebar { get; }
@@ -300,7 +374,9 @@ public sealed partial class MainViewModel : Observable, IDisposable
     internal MainViewModel(StateStore? storage, IServiceClient client, Func<ConnectSpec, CancellationToken, Task>? probe, Func<Server, LatencyMode, bool, CancellationToken, Action?, Task<LatencyResult>>? latencyProbe = null)
     {
         service = client; testProbe = probe; testLatency = latencyProbe;
-        store = storage ?? new(); Data = store.Load();
+        store = storage ?? new();
+        log = new(storage is null ? Paths.Logs : Path.Combine(store.Root, "logs"), "app");
+        Data = store.Load();
         // 0.1.32–0.1.33 domain groups become ordinary rules inside folders.
         if (RuleFolders.MigrateDomainGroups(Data)) store.Save(Data);
         if (Settings.EnabledIntegrations is null)
@@ -316,7 +392,6 @@ public sealed partial class MainViewModel : Observable, IDisposable
         activeProfile = Data.Profiles.FirstOrDefault(p => p.Id == Data.SelectedProfileId) ?? Data.Profiles[0];
         selectedServer = Settings.RestoreServer ? Data.Servers.FirstOrDefault(s => s.Id == Data.SelectedServerId) : null;
         page = new HomePage(this);
-        Presets = PresetCatalog.Load();
         AttachProfile(); RefreshServers(); RefreshRules();
         Navigate = new Command(p => Go((string)p!)); CollapseSidebar = new Command(_ => SidebarCollapsed = !SidebarCollapsed);
         InitializeRoutingCommands();
@@ -331,14 +406,26 @@ public sealed partial class MainViewModel : Observable, IDisposable
             node.Latency = "—"; node.LatencyMs = null; Save(); RefreshServers();
             if (SelectedServer?.Id == node.Id || ActiveProfile.VpnServerIds.Contains(node.Id)) QueueApply();
         });
-        FavoriteServer = new Command(p => { var s = (Server)p!; s.Favorite = !s.Favorite; Save(); });
+        FavoriteServer = new Command(p => { if (p is Server s) { s.Favorite = !s.Favorite; Save(); if (FavoritesOnly) RefreshServers(); } });
+        ClearServerFilter = new Command(_ => { FavoritesOnly = false; ServerSearch = ""; });
+        ClearRuleSearch = new Command(_ => RuleSearch = "");
         PingAll = Async(_ => ScanAsync(true), () => !Scanning && DisplayServers.Any(s => s.Supported || (LatencyMode)LatencyIndex is LatencyMode.Tcp or LatencyMode.Icmp));
-        PingServer = Async(async p => { if ((p as Server ?? SelectedServer) is not { } node) return; if (Connected && ReferenceEquals(node, ActiveNode) && testProbe is null) { liveFailures = 1; await MeasureLiveAsync(); } else await MeasureServerAsync(node, true, lifetime.Token); }, () => !Scanning);
+        PingServer = Async(async p => { if ((p as Server ?? ActiveNode) is not { } node) return; if (Connected && ReferenceEquals(node, ActiveNode) && testProbe is null) { liveFailures = 1; await MeasureLiveAsync(); } else await MeasureServerAsync(node, true, lifetime.Token); }, () => !Scanning);
         ChangeRoutingMode = new Command(_ => { var mode = Dialogs.RoutingMode(IsWholePc); if (mode is { } all) IsWholePc = all; });
         CancelPing = new Command(_ => { scanGeneration++; scan?.Cancel(); NotifyScan(); }, () => Scanning && scan?.IsCancellationRequested == false);
-        RefreshSubscriptions = Async(async _ => { foreach (var sub in Data.Subscriptions.ToArray()) await RefreshSubAsync(sub); });
+        RefreshSubscriptions = Async(async _ =>
+        {
+            var failed = 0;
+            foreach (var sub in Data.Subscriptions.ToArray())
+            {
+                try { await RefreshSubAsync(sub); }
+                catch (Exception e) when (e is UserError or HttpRequestException or IOException or OperationCanceledException && !lifetime.IsCancellationRequested)
+                { failed++; log.Write("Subscription refresh failed: " + e.GetType().Name); }
+            }
+            if (failed > 0) Banner = T($"Не удалось обновить подписок: {failed}. Сохранены предыдущие серверы.", $"Failed to refresh {failed} subscription(s). Previous servers kept.");
+        }, () => Data.Subscriptions.Count > 0);
         AddTrustTunnel = new Command(_ => { var sub = Dialogs.ManualTrustTunnel(); if (sub is null) return; var nodes = VlessParser.ParseSubscription(sub.Source); Data.Subscriptions.Add(sub); ReplaceServers(sub, nodes); Save(); Go("Servers"); });
-        ToggleSubscriptionVisibility = new Command(p => { if (p is not Subscription sub) return; sub.Hidden = !sub.Hidden; Save(); RefreshServers(); });
+        ToggleSubscriptionVisibility = new Command(p => { if (p is not Subscription sub) return; sub.Hidden = !sub.Hidden; Save(); RefreshServers(); CheckServerPool(); });
         AddSubscription = Async(async _ => { var sub = Dialogs.Subscription(null); if (sub is null) return; var (servers, info) = await SubscriptionLoader.LoadWithInfoAsync(sub.Source, lifetime.Token); sub.Apply(info); Data.Subscriptions.Add(sub); ReplaceServers(sub, servers); Save(); Go("Servers"); });
         ImportQuickSubscription = Async(async _ =>
         {
@@ -353,7 +440,10 @@ public sealed partial class MainViewModel : Observable, IDisposable
             }
             finally { Importing = false; }
         }, () => !Importing && !string.IsNullOrWhiteSpace(QuickSource));
-        EditSubscription = Async(async p => { var old = (Subscription)p!; var sub = Dialogs.Subscription(old); if (sub is null) return; var servers = await SubscriptionLoader.LoadAsync(sub.Source, lifetime.Token); old.Name = sub.Name; old.Source = sub.Source; ReplaceServers(old, servers); Save(); Notify(nameof(NoSubscriptions)); });
+        EditSubscription = Async(async p =>
+        {
+            if (p is Subscription old && Dialogs.Subscription(old) is { } edit) await RefreshSubAsync(old, edit);
+        });
         RefreshSubscription = Async(p => RefreshSubAsync((Subscription)p!));
         ExportBackup = new Command(_ =>
         {
@@ -386,14 +476,24 @@ public sealed partial class MainViewModel : Observable, IDisposable
                 foreach (var property in typeof(Settings).GetProperties().Where(p => p.CanWrite && p.Name != nameof(Settings.DesignVersion))) property.SetValue(Settings, property.GetValue(settings));
             MigrateIntegrations();
             Notify(nameof(NetBirdEnabled)); Notify(nameof(RouteChoices)); Notify(nameof(EmptyRulesDetail)); Notify(nameof(ScanOnOpen));
+            Notify(nameof(ListMode)); Notify(nameof(SecondColumn)); RefreshServers();
             Save(); if (rules.Count > 0) RulesChanged(); else QueueApply();
             Banner = T($"Восстановлено подписок: {added}, правил: {rules.Count}", $"Restored subscriptions: {added}, rules: {rules.Count}") + (failed > 0 ? T($" · не удалось: {failed}", $" · failed: {failed}") : "");
         });
         // Provider links are validated as https when stored (ProviderInfo.SafeLink).
         OpenProviderLink = new Command(p => { if (ProviderInfo.SafeLink(p as string) is { Length: > 0 } link) Process.Start(new ProcessStartInfo(link) { UseShellExecute = true }); });
-        DeleteSubscription = Async(async p => { var sub = (Subscription)p!; if (!Dialogs.Confirm(T("Удалить подписку?", "Delete subscription?"), sub.Name)) return; if (Connected && SelectedServer?.SubscriptionId == sub.Id) await DisconnectAsync(); Data.Subscriptions.Remove(sub); foreach (var s in Data.Servers.Where(s => s.SubscriptionId == sub.Id).ToArray()) Data.Servers.Remove(s); if (!Data.Servers.Contains(SelectedServer!)) SelectedServer = Data.Servers.FirstOrDefault(); Save(); RefreshServers(); Notify(nameof(NoSubscriptions)); });
+        DeleteSubscription = Async(async p =>
+        {
+            if (p is not Subscription sub || !Dialogs.Confirm(T("Удалить подписку?", "Delete subscription?"), sub.Name)) return;
+            if ((Connected || ConnectionBusy || desiredConnected) && SelectedServer?.SubscriptionId == sub.Id) await DisconnectAsync();
+            Data.Subscriptions.Remove(sub);
+            refreshAttempts.Remove(sub.Id);
+            Data.Servers = new(Data.Servers.Where(s => s.SubscriptionId != sub.Id));
+            if (SelectedServer?.SubscriptionId == sub.Id) SelectedServer = DisplayServers.FirstOrDefault(s => s.Supported);
+            Save(); RefreshServers(); CheckServerPool(); Notify(nameof(NoSubscriptions)); Notify(nameof(Data));
+        });
         AddRule = new Command(_ => { var rule = Dialogs.Rule(null, Data.Servers, draft => Dialogs.RouteCheck(this, draft), NetBirdEnabled, ActiveProfile.Folders); if (rule is not null) InsertRule(rule); });
-        EditRule = new Command(p => { var rule = (RoutingRule)p!; var edit = Dialogs.Rule(rule, Data.Servers, draft => Dialogs.RouteCheck(this, draft), NetBirdEnabled, ActiveProfile.Folders, rule.FolderId); if (edit is null) return; var i = ActiveProfile.Rules.IndexOf(rule); rule.PropertyChanged -= OnRuleChanged; ActiveProfile.Rules[i] = edit; CompactFolders(); RulesChanged(); });
+        EditRule = new Command(p => { var rule = (RoutingRule)p!; var edit = Dialogs.Rule(rule, Data.Servers, draft => Dialogs.RouteCheck(this, draft), NetBirdEnabled, ActiveProfile.Folders, rule.FolderId); if (edit is null) return; var i = ActiveProfile.Rules.IndexOf(rule); if (i < 0) return; rule.PropertyChanged -= OnRuleChanged; ActiveProfile.Rules[i] = edit; CompactFolders(); RulesChanged(); });
         MoveRuleUp = new Command(p => { if (p is RoutingRule rule) MoveRule(rule, -1); });
         MoveRuleDown = new Command(p => { if (p is RoutingRule rule) MoveRule(rule, 1); });
         DeleteRule = new Command(p => { var rule = (RoutingRule)p!; rule.PropertyChanged -= OnRuleChanged; ActiveProfile.Rules.Remove(rule); RulesChanged(); });
@@ -405,7 +505,22 @@ public sealed partial class MainViewModel : Observable, IDisposable
         ImportProfile = new Command(_ => { var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "Bebekon profile (*.json)|*.json" }; if (dialog.ShowDialog() != true) return; try { var profile = ProfileCodec.Import(File.ReadAllText(dialog.FileName)); Data.Profiles.Add(profile); ActiveProfile = profile; } catch (Exception e) { Report(e); } });
         SaveSettings = new Command(_ => { if (Settings.Mtu is < 1280 or > 9000) { Banner = "MTU: 1280–9000"; return; } I18n.Set(Settings.Language); AutoStart.Set(Settings.StartWithWindows); Save(); NotifyStatus(); QueueApply(); Banner = T("Настройки сохранены", "Settings saved"); });
         ChangeTunnelMode = new Command(p => { if ((string)p! == "DNS") { Go("Settings"); return; } SetTunnelMode((string)p! == "TUN" ? TunnelMode.Tun : TunnelMode.Proxy); });
-        OpenLogs = Async(async _ => { try { var reply = await service.SendAsync(new("GetLogs")); if (reply.Ok && reply.Message is not null) new SafeLog(Paths.Logs, "service").Write(reply.Message); } catch { } OpenFolder(Paths.Logs); });
+        OpenLogs = Async(async _ =>
+        {
+            try
+            {
+                var reply = await service.SendAsync(new("GetLogs"), ct: lifetime.Token);
+                if (reply is { Ok: true, Message: { } snapshot })
+                {
+                    Directory.CreateDirectory(Paths.Logs);
+                    var lines = snapshot.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).TakeLast(120).Select(SafeLog.Redact);
+                    await File.WriteAllLinesAsync(Path.Combine(Paths.Logs, "service.log"), lines, lifetime.Token);
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or UserError or OperationCanceledException)
+            { Banner = T("Доступны только локальные логи. Не удалось получить журнал службы.", "Only local logs are available. Could not read the helper log."); }
+            OpenFolder(Paths.Logs);
+        });
         OpenConfig = new Command(_ => OpenFolder(store.Root));
         RestartService = Async(async _ => { await EnsureServiceAsync(); var reconnect = Connected; if (reconnect) await DisconnectAsync(); try { await service.SendAsync(new("Shutdown")); await Task.Delay(350); } catch { } var reply = await service.SendAsync(new("GetStatus"), true); if (!reply.Ok) throw new UserError(reply.Message ?? "Service unavailable."); if (reconnect) await ConnectAsync(); Banner = T("Служба перезапущена", "Service restarted"); });
         DismissBanner = new Command(_ => Banner = null);
@@ -425,8 +540,24 @@ public sealed partial class MainViewModel : Observable, IDisposable
     public async Task InitializeAsync(bool systemStartup = false)
     {
         _ = WatchUpdatesAsync();
-        try { var response = await service.SendAsync(new("GetStatus")); ApplyStatus(response.Status); if (Connected) { await DisconnectAsync(); await ConnectAsync(); } }
-        catch { SystemProxy.Restore(); }
+        var startupGeneration = monitorId;
+        try
+        {
+            var response = await service.SendAsync(new("GetStatus"), ct: lifetime.Token);
+            if (response.Ok && startupGeneration == monitorId && !desiredConnected && !lifetime.IsCancellationRequested)
+            {
+                ApplyStatus(response.Status);
+                if (Connected) { await DisconnectAsync(); await ConnectAsync(); }
+                else SystemProxy.Restore(onlyIfOwned: true);
+            }
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return; }
+        catch (Exception e)
+        {
+            if (startupGeneration == monitorId && !desiredConnected) SystemProxy.Restore(onlyIfOwned: true);
+            log.Write("Startup helper status unavailable: " + e.GetType().Name);
+        }
+        if (lifetime.IsCancellationRequested) return;
         _ = RefreshMapOriginAsync();
         WarnSubscription();
         _ = AutoRefreshAsync();
@@ -446,7 +577,7 @@ public sealed partial class MainViewModel : Observable, IDisposable
                 foreach (var sub in Data.Subscriptions.Where(s => s.RefreshDue(now) && (!refreshAttempts.TryGetValue(s.Id, out var last) || now - last >= TimeSpan.FromHours(1))).ToArray())
                 {
                     refreshAttempts[sub.Id] = now;
-                    try { await RefreshSubAsync(sub); log.Write("Subscription refreshed automatically."); }
+                    try { if (await RefreshSubAsync(sub)) log.Write("Subscription refreshed automatically."); }
                     catch (Exception e) when (e is not OperationCanceledException || !lifetime.IsCancellationRequested) { log.Write("Automatic subscription refresh failed: " + e.GetType().Name); }
                 }
                 await Task.Delay(TimeSpan.FromMinutes(30), lifetime.Token);
@@ -552,17 +683,28 @@ public sealed partial class MainViewModel : Observable, IDisposable
         var identity = ServerRefresh.ConnectionKey(node);
         latency.DetectCountries = MapLocationEnabled && !Scanning;
         bool Current() => generation == latencyGeneration && latestLatencyRequests.GetValueOrDefault(node.Id) == request && (Data.Servers.Contains(node) || ReferenceEquals(SelectedServer, node)) && identity == ServerRefresh.ConnectionKey(node);
-        var result = await (testLatency ?? latency.MeasureAsync)(node, mode, force, token, () => { if (Current() && node.LatencyMs is null) node.Latency = T("Проверка…", "Checking…"); });
-        token.ThrowIfCancellationRequested();
-        if (!Current()) return;
-        var supported = node.Supported || mode is LatencyMode.Tcp or LatencyMode.Icmp;
-        node.Latency = !supported ? "—" : result.Milliseconds is { } ms
-            ? ms + T(" мс", " ms")
-            : result.TimedOut ? T("Таймаут", "Timeout") : T("Недоступен", "Unavailable");
-        node.MeasuredMode = result.Mode;
-        node.LatencyMs = result.Milliseconds ?? (supported ? -1 : null);
-        if (result.Country is { } country && node.CountryCode.Length == 0) { node.DetectedCountry = country; Save(); if (ReferenceEquals(node, SelectedServer)) Notify(nameof(SelectedCountry)); }
-        QueuePingSort();
+        try
+        {
+            var result = await (testLatency ?? latency.MeasureAsync)(node, mode, force, token, () => { if (Current() && node.LatencyMs is null) node.Latency = T("Проверка…", "Checking…"); });
+            token.ThrowIfCancellationRequested();
+            if (!Current()) return;
+            var supported = node.Supported || mode is LatencyMode.Tcp or LatencyMode.Icmp;
+            node.Latency = !supported ? "—" : result.Milliseconds is { } ms
+                ? ms + T(" мс", " ms")
+                : result.TimedOut ? T("Таймаут", "Timeout") : T("Недоступен", "Unavailable");
+            node.MeasuredMode = result.Mode;
+            node.LatencyMs = result.Milliseconds ?? (supported ? -1 : null);
+            if (result.Country is { } country && node.CountryCode.Length == 0) { node.DetectedCountry = country; Save(); if (ReferenceEquals(node, SelectedServer)) Notify(nameof(SelectedCountry)); }
+            QueuePingSort();
+        }
+        finally
+        {
+            if (latestLatencyRequests.GetValueOrDefault(node.Id) == request)
+            {
+                latestLatencyRequests.Remove(node.Id);
+                if (node.Latency is "Проверка…" or "Checking…") node.Latency = "—";
+            }
+        }
     }
     private async void QueuePingSort()
     {
@@ -572,39 +714,88 @@ public sealed partial class MainViewModel : Observable, IDisposable
         catch (OperationCanceledException) { }
         finally { pingSortPending = false; }
     }
-    private async Task RefreshSubAsync(Subscription sub) { var (servers, info) = await SubscriptionLoader.LoadWithInfoAsync(sub.Source, lifetime.Token); sub.Apply(info); ReplaceServers(sub, servers); Save(); WarnSubscription(); }
+    private readonly Dictionary<Subscription, object> pendingRefreshes = [];
+    internal async Task<bool> RefreshSubAsync(Subscription sub, Subscription? edit = null,
+        Func<string, CancellationToken, Task<(List<Server> Servers, ProviderInfo Info)>>? load = null)
+    {
+        if (!Data.Subscriptions.Contains(sub) || edit is null && pendingRefreshes.ContainsKey(sub)) return false;
+        var ticket = new object();
+        pendingRefreshes[sub] = ticket;
+        var source = sub.Source;
+        bool Current() => !lifetime.IsCancellationRequested && Data.Subscriptions.Contains(sub)
+            && pendingRefreshes.GetValueOrDefault(sub) == ticket && sub.Source == source;
+        try
+        {
+            (List<Server> Servers, ProviderInfo Info) result;
+            try { result = await (load ?? SubscriptionLoader.LoadWithInfoAsync)(edit?.Source ?? source, lifetime.Token); }
+            catch (Exception) when (!Current()) { return false; }
+            if (!Current()) return false;
+            if (edit is not null) { sub.Name = edit.Name; sub.Source = edit.Source; }
+            sub.Apply(result.Info); ReplaceServers(sub, result.Servers); Save(); WarnSubscription();
+            return true;
+        }
+        finally { if (pendingRefreshes.GetValueOrDefault(sub) == ticket) pendingRefreshes.Remove(sub); }
+    }
     /// <summary>Warn before the provider cuts the selected server off (expiry or traffic limit).</summary>
     private void WarnSubscription() { if (Data.Subscriptions.FirstOrDefault(s => s.Id == SelectedServer?.SubscriptionId) is { HasWarning: true } sub) Banner = sub.Name + ": " + sub.Warning; }
     internal void ReplaceServers(Subscription sub, List<Server> incoming)
     {
         var oldId = SelectedServer?.Id;
         var merged = ServerRefresh.Merge(sub.Id, Data.Servers, incoming, oldId);
-        foreach (var s in Data.Servers.Where(s => s.SubscriptionId == sub.Id).ToArray()) Data.Servers.Remove(s);
-        foreach (var s in merged) Data.Servers.Add(s);
+        Data.Servers = new(Data.Servers.Where(s => s.SubscriptionId != sub.Id).Concat(merged));
         sub.Updated = DateTimeOffset.Now; sub.ServerCount = incoming.Count;
         replacingServers = true;
-        try { SelectedServer = oldId is null ? Data.Servers.FirstOrDefault(s => s.Supported) : Data.Servers.FirstOrDefault(s => s.Id == oldId) ?? SelectedServer; }
+        try { SelectedServer = oldId is null ? DisplayServers.FirstOrDefault(s => s.Supported) : Data.Servers.FirstOrDefault(s => s.Id == oldId) ?? SelectedServer; }
         finally { replacingServers = false; }
-        RefreshServers(); Notify(nameof(NoSubscriptions)); Data.Subscriptions = new(Data.Subscriptions); Notify(nameof(Data));
+        sub.Notify(nameof(Subscription.Name)); sub.Notify(nameof(Subscription.SafeSource));
+        sub.Notify(nameof(Subscription.Summary)); sub.Notify(nameof(Subscription.ServerCount));
+        RefreshServers(); CheckServerPool(); Notify(nameof(NoSubscriptions)); Notify(nameof(Data));
     }
-    private IEnumerable<Server> DisplayServers => Data.Servers.Where(s => !Data.Subscriptions.Any(sub => sub.Id == s.SubscriptionId && sub.Hidden));
+    internal IEnumerable<Server> DisplayServers
+    {
+        get
+        {
+            var hidden = Data.Subscriptions.Where(s => s.Hidden).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            return hidden.Count == 0 ? Data.Servers : Data.Servers.Where(s => !hidden.Contains(s.SubscriptionId));
+        }
+    }
     public void RefreshServers()
     {
-        foreach (var server in Data.Servers) server.SubscriptionLabel = Data.Subscriptions.FirstOrDefault(s => s.Id == server.SubscriptionId)?.Name ?? "";
-        IEnumerable<Server> servers = DisplayServers.Where(s => s.Name.Contains(ServerSearch, StringComparison.OrdinalIgnoreCase) || s.SubscriptionLabel.Contains(ServerSearch, StringComparison.OrdinalIgnoreCase));
-        servers = SortIndex == 0 ? servers.OrderBy(s => s.LatencyMs is >= 0 ? s.LatencyMs : long.MaxValue).ThenBy(s => s.Name) : servers.OrderBy(s => s.Name);
-        var array = servers.ToArray(); var rows = new List<ServerRow>();
-        for (var i = 0; i < array.Length; i += ListMode ? 1 : 2) rows.Add(new(array[i], !ListMode && i + 1 < array.Length ? array[i + 1] : null));
-        // Move existing rows instead of clearing the list on every completed probe.
-        for (var i = 0; i < rows.Count; i++) {
-            if (i < ServerRows.Count && ServerRows[i] == rows[i]) continue;
-            var existing = ServerRows.IndexOf(rows[i]);
-            if (existing >= 0) ServerRows.Move(existing, i); else ServerRows.Insert(i, rows[i]);
+        var labels = Data.Subscriptions.ToDictionary(s => s.Id, StringComparer.Ordinal);
+        var search = ServerSearch.Trim();
+        var matches = new List<Server>(Data.Servers.Count);
+        visibleServerCount = 0;
+        foreach (var server in Data.Servers)
+        {
+            var sub = labels.GetValueOrDefault(server.SubscriptionId);
+            server.SubscriptionLabel = sub?.Name ?? "";
+            if (sub?.Hidden == true) continue;
+            visibleServerCount++;
+            if (FavoritesOnly && !server.Favorite) continue;
+            if (search.Length == 0 || server.Name.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                server.SubscriptionLabel.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                server.Protocol.Contains(search, StringComparison.OrdinalIgnoreCase)) matches.Add(server);
         }
-        while (ServerRows.Count > rows.Count) ServerRows.RemoveAt(ServerRows.Count - 1);
-        Notify(nameof(ServerCount)); Notify(nameof(NoServers)); Notify(nameof(ServerLabel));
-        // Auto mode follows refreshed or hidden subscriptions; latency changes alone don't reconnect.
-        if (Settings.AutoServer && desiredConnected && spec?.AutoServers is { } running && AutoKey(running) != AutoKey(DisplayServers)) QueueApply();
+        matchedServerCount = matches.Count;
+        var array = (SortIndex == 0
+            ? matches.OrderBy(s => s.LatencyMs is >= 0 ? s.LatencyMs : long.MaxValue).ThenBy(s => s.Name)
+            : matches.OrderBy(s => s.Name)).ToArray();
+        var count = ListMode ? array.Length : (array.Length + 1) / 2;
+        var replacement = count == serverRows.Count ? null : new List<ServerRow>(count);
+        for (var index = 0; index < count; index++)
+        {
+            var i = ListMode ? index : index * 2;
+            var right = !ListMode && i + 1 < array.Length ? array[i + 1] : null;
+            if (index < serverRows.Count)
+            {
+                serverRows[index].Update(array[i], right);
+                replacement?.Add(serverRows[index]);
+            }
+            else replacement!.Add(new(array[i], right));
+        }
+        if (replacement is not null) serverRows.Reconcile(replacement);
+        Notify(nameof(ServerCount)); Notify(nameof(NoServers)); Notify(nameof(ServerLabel)); Notify(nameof(ActiveNode)); Notify(nameof(SelectedCountry));
+        Notify(nameof(NoServerMatches)); Notify(nameof(AllServersHidden)); Notify(nameof(HasServerFilter));
     }
     /// <summary>System-protected rules are evaluated before ordinary ones; user order applies within each group.</summary>
     private void QueueApply()
@@ -650,7 +841,8 @@ public sealed partial class MainViewModel : Observable, IDisposable
     private async Task ConnectCoreAsync(bool restart = false, bool automatic = false)
     {
         var oldSpec = spec;
-        monitorId++; networkDelay?.Cancel();
+        monitorId++;
+        if (!recovering || !automatic) networkDelay?.Cancel();
         connectionAttempt?.Dispose(); connectionAttempt = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         var token = connectionAttempt.Token;
         try
@@ -681,6 +873,7 @@ public sealed partial class MainViewModel : Observable, IDisposable
             store.SaveConnection(spec);
             await EnsureServiceAsync();
             token.ThrowIfCancellationRequested();
+            log.Write(restart ? "Requesting tunnel configuration change." : automatic ? "Requesting automatic tunnel recovery." : "Requesting tunnel start.");
             var reply = await service.SendAsync(new(restart ? "RestartCore" : "StartCore", spec), true, token);
             if (!reply.Ok)
             {
@@ -691,11 +884,30 @@ public sealed partial class MainViewModel : Observable, IDisposable
                 }
                 throw new UserError(reply.Message ?? reply.Status.Error ?? "Не удалось подключиться.");
             }
-            await ProbeConnectionAsync(spec, token);
+            try { await ProbeConnectionAsync(spec, token); }
+            catch (Exception failure) when ((restart || automatic) && !token.IsCancellationRequested &&
+                                            failure is HttpRequestException or TaskCanceledException or TimeoutException)
+            {
+                // A TUN switch can temporarily stall DNS. Retry against this very core rather than
+                // tearing it down and repeating driver initialization on each missed heartbeat.
+                log.Write("Tunnel check delayed after restart; retrying on the same core.");
+                Banner = T("Туннель запущен. Повторно проверяем связь…", "Tunnel started. Checking connectivity again…");
+                await Task.Delay(testProbe is null ? 2500 : 20, token);
+                var check = await service.SendAsync(new("GetStatus"), ct: token);
+                if (!check.Ok || check.Status.State != ConnectionState.Connected || check.Status.CorePid != reply.Status.CorePid) throw;
+                await ProbeConnectionAsync(spec, token);
+                Banner = null;
+            }
             token.ThrowIfCancellationRequested();
-            if (spec.Settings.TunnelMode == TunnelMode.Proxy && testProbe is null) SystemProxy.Enable();
+            if (testProbe is null)
+            {
+                if (spec.Settings.TunnelMode == TunnelMode.Proxy) SystemProxy.Enable();
+                else if (oldSpec?.Settings.TunnelMode == TunnelMode.Proxy && !SystemProxy.Restore(onlyIfOwned: true))
+                    throw new UserError(T("Не удалось восстановить системный прокси Windows.", "Could not restore the Windows system proxy."));
+            }
             appliedConfigurationVersion = version;
             ApplyStatus(reply.Status); _ = MonitorAsync();
+            log.Write("Tunnel verified.");
             // IP lookup is cosmetic; don't hold the connection gate for its HTTP timeout.
             if (testProbe is null) _ = UpdateIpAsync(spec, monitorId, token);
             if (version != configurationVersion) ScheduleApply();
@@ -728,24 +940,17 @@ public sealed partial class MainViewModel : Observable, IDisposable
     private async Task ProbeConnectionAsync(ConnectSpec current, CancellationToken token)
     {
         if (testProbe is not null) { await testProbe(current, token); return; }
-        // A cold first request over a phone hotspot or mobile link can need several round trips.
-        // One slow endpoint must not tear down a working tunnel, so allow time and a second target.
-        Exception? failure = null;
-        foreach (var target in new[] { "https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204" })
-        {
-            try
-            {
-                using var http = LatencyService.ProbeClient(current); http.Timeout = TimeSpan.FromSeconds(10);
-                using var response = await http.GetAsync(target, token); response.EnsureSuccessStatusCode(); return;
-            }
-            catch (Exception e) when ((e is HttpRequestException or TaskCanceledException) && !token.IsCancellationRequested) { failure = e; }
-        }
+        using var http = LatencyService.ProbeClient(current);
+        http.Timeout = Timeout.InfiniteTimeSpan;
+        try { await TunnelHealth.VerifyAsync(http, token); return; }
+        catch (HttpRequestException) when (!token.IsCancellationRequested) { }
         if (current.Profile.ActiveRules.Any(rule => rule.FallbackServerIds is { Count: > 0 }))
         {
             var reply = await service.SendAsync(new("GetStatus"), ct: token);
             if (reply.Ok && reply.Status is { State: ConnectionState.Connected, HasHealthyFallback: true }) return;
         }
-        throw failure!;
+        log.Write("Tunnel check failed on all destinations.");
+        throw new HttpRequestException("Tunnel health check failed.");
     }
     private async Task MonitorNetBirdAsync()
     {
@@ -758,31 +963,56 @@ public sealed partial class MainViewModel : Observable, IDisposable
             {
                 if (!NetBirdEnabled) { changes.Reset(); continue; }
                 var active = spec;
-                var affectsPolicy = Connected && active is not null &&
-                    (active.Settings.TunnelMode == TunnelMode.Tun || active.Profile.UsesNetBird);
-                if (!affectsPolicy && PageName is not ("Home" or "Connections")) continue;
+                var affectsPolicy = Connected && active is not null && NetBirdRouting.RequiresLivePolicy(active);
+                if (!affectsPolicy && (!dashboardVisible || PageName is not ("Home" or "Connections"))) continue;
                 var actual = await NetBirdClient.GetStatusAsync(lifetime.Token);
                 if (!NetBirdEnabled) { changes.Reset(); continue; }
                 ShowNetBird(actual);
                 if (!affectsPolicy || !ReferenceEquals(active, spec) || !Connected ||
                     actual.State is "Unavailable" or "Unknown") { changes.Reset(); continue; }
+                var usesRoutes = active!.Profile.UsesNetBird;
+                var generation = monitorId;
                 NetBirdRouting? routing;
-                try { routing = await NetBirdRouting.DiscoverAsync(actual.PeerAddress, lifetime.Token); }
+                try
+                {
+                    // The management channel can be reconnecting while the installed adapter
+                    // and its data path remain intact. Don't treat this as losing a route.
+                    var peer = actual.PeerAddress ?? (appliedNetBirdAdapter ? active.NetBirdPeer : null);
+                    routing = await NetBirdRouting.DiscoverAsync(peer, lifetime.Token, includeZones: usesRoutes);
+                }
                 catch (NetworkInformationException) { changes.Reset(); continue; }
-                if (!ReferenceEquals(active, spec) || !Connected || !NetBirdEnabled) { changes.Reset(); continue; }
+                if (!ReferenceEquals(active, spec) || generation != monitorId || !Connected || !NetBirdEnabled) { changes.Reset(); continue; }
                 if (!ReferenceEquals(observed, active)) { changes.Reset(); observed = active; }
-                var stamp = NetBirdRouting.PolicyKey(active!, actual.PeerAddress, actual.ControlHosts, routing);
-                if (!changes.ShouldApply(appliedNetBirdPolicy, stamp)) continue;
-                log.Write("NetBird routing changed; applying.");
+                if (!actual.Connected && routing is not null || actual.Connected && routing is null)
+                {
+                    changes.Reset();
+                    continue;
+                }
+                // During reconnect the CLI often omits one or both control endpoints.
+                // A shortened list is not evidence that the tunnel's DNS policy changed.
+                var hosts = actual.ControlHosts;
+                if (active.NetBirdControlHosts is { Length: > 0 } previous && hosts.Length < previous.Length && appliedNetBirdAdapter == (routing is not null))
+                { changes.Reset(); continue; }
+                var stamp = NetBirdRouting.PolicyKey(active, actual.PeerAddress, hosts, routing);
+                var lost = appliedNetBirdAdapter && routing is null;
+                if (!changes.ShouldApplyStable(appliedNetBirdPolicy, stamp, usesRoutes, lost, Environment.TickCount64)) continue;
+                log.Write($"NetBird policy stable; applying. Rules={usesRoutes}, adapterLost={lost}.");
                 QueueApply();
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     }
     private string? appliedNetBirdPolicy;
+    private bool appliedNetBirdAdapter;
     private async Task UpdateIpAsync(ConnectSpec current, int generation, CancellationToken token)
     {
-        try { var value = await LatencyService.VpnIpAsync(current, token); if (generation == monitorId && Connected) VpnIp = value; } catch { }
+        var outbound = traffic?.ActiveOutbound;
+        try
+        {
+            var value = await LatencyService.VpnIpAsync(current, token);
+            if (generation == monitorId && Connected && traffic?.ActiveOutbound == outbound) VpnIp = value;
+        }
+        catch (Exception e) when (e is UserError or HttpRequestException or OperationCanceledException or IOException) { }
     }
     private async Task EnsureServiceAsync()
     {
@@ -801,13 +1031,12 @@ public sealed partial class MainViewModel : Observable, IDisposable
         catch { State = ConnectionState.Error; throw; }
         finally { connectionGate.Release(); }
     }
-    /// <param name="reconnecting">Leak protection keeps blocking until the following connect.</param>
-    private async Task StopConnectionCoreAsync(bool reconnecting = false)
+    private async Task StopConnectionCoreAsync()
     {
         monitorId++; networkDelay?.Cancel(); connectionAttempt?.Cancel(); State = ConnectionState.Disconnecting;
         try
         {
-            var reply = await service.SendAsync(new("StopCore", KeepBlocking: reconnecting), true, lifetime.Token);
+            var reply = await service.SendAsync(new("StopCore"), true, lifetime.Token);
             if (!reply.Ok) throw new UserError(reply.Message ?? "Не удалось остановить VPN.");
             ApplyStatus(reply.Status);
         }
@@ -841,7 +1070,7 @@ public sealed partial class MainViewModel : Observable, IDisposable
                     Banner = T("Ядро VPN остановилось. Фильтры защиты WFP действуют.", "The VPN core stopped. WFP protection remains active.");
                 _ = RefreshMapOriginAsync();
                 _ = RefreshMapDestinationAsync();
-                if (started is { } time) Session = (DateTimeOffset.UtcNow - time).ToString(@"hh\:mm\:ss");
+                if (started is { } time) Session = FormatSession(DateTimeOffset.UtcNow - time);
                 if (!Connected && testProbe is null) SystemProxy.Restore();
             }
         }
@@ -853,6 +1082,11 @@ public sealed partial class MainViewModel : Observable, IDisposable
             State = ConnectionState.Error; SetTraffic(null); log.Write("Status monitor lost the helper: " + e.GetType().Name);
             if (desiredConnected) ScheduleReconnect(); else Report(e);
         }
+    }
+    internal static string FormatSession(TimeSpan duration)
+    {
+        if (duration < TimeSpan.Zero) duration = TimeSpan.Zero;
+        return $"{(long)duration.TotalHours:00}:{duration.Minutes:00}:{duration.Seconds:00}";
     }
     private void CancelReconnect() { reconnectDelay?.Cancel(); reconnectDelay?.Dispose(); reconnectDelay = null; reconnectFailures = 0; }
     /// <summary>Like other VPN clients, keep the user's choice to stay connected: retry with backoff until it works or the user disconnects.</summary>
@@ -882,9 +1116,13 @@ public sealed partial class MainViewModel : Observable, IDisposable
                 try
                 {
                     var status = await service.SendAsync(new("GetStatus"), ct: token);
+                    token.ThrowIfCancellationRequested();
                     if (status.Ok && status.Status.State == ConnectionState.Connected)
                     {
-                        ApplyStatus(status.Status); _ = MonitorAsync(); reconnectFailures = 0; Banner = null; return;
+                        if (spec?.Settings.TunnelMode == TunnelMode.Proxy && testProbe is null) SystemProxy.Enable();
+                        ApplyStatus(status.Status); _ = MonitorAsync(); Banner = null;
+                        if (appliedConfigurationVersion != configurationVersion) ScheduleApply();
+                        return;
                     }
                 }
                 catch (Exception) when (!token.IsCancellationRequested) { }
@@ -904,15 +1142,26 @@ public sealed partial class MainViewModel : Observable, IDisposable
             }
             ScheduleReconnect();
         }
+        finally
+        {
+            if (reconnectDelay?.Token == token) CancelReconnect();
+        }
     }
     /// <summary>The core stopped while leak protection holds traffic; keep the service (and its block) alive.</summary>
     private bool Blocking => Protection?.Filters > 0 && State == ConnectionState.Error;
     private bool Monitoring => Connected || Blocking;
     private ProtectionStatus? protection;
     public ProtectionStatus? Protection { get => protection; private set { if (Set(ref protection, value)) { Notify(nameof(StatusDetail)); Notify(nameof(ProtectionSummary)); Notify(nameof(DestinationDetails)); Notify(nameof(DestinationToggle)); CommandManager.InvalidateRequerySuggested(); } } }
-    private void ApplyStatus(ServiceStatus s) { appliedNetBirdPolicy = s.NetBirdPolicyKey; Protection = s.Protection; State = s.State; started = s.ConnectedAt; SetTraffic(s.State == ConnectionState.Connected ? s.Traffic : null); if (s.Error is not null) Banner = s.Error; }
+    private void ApplyStatus(ServiceStatus s)
+    {
+        appliedNetBirdPolicy = s.NetBirdPolicyKey; appliedNetBirdAdapter = s.NetBirdInterface is not null; Protection = s.Protection; State = s.State; started = s.ConnectedAt;
+        SetTraffic(Connected ? s.Traffic : null);
+        if (!Connected) { Session = "—"; VpnIp = "—"; }
+        if (s.Error is not null) Banner = s.Error;
+    }
     private void SetTraffic(TrafficSnapshot? value)
     {
+        if (traffic == value) return;
         if (value is null) { DownloadHistory = Array.Empty<double>(); UploadHistory = Array.Empty<double>(); }
         else if (traffic?.SampledAt != value.SampledAt)
         {
@@ -920,12 +1169,28 @@ public sealed partial class MainViewModel : Observable, IDisposable
             DownloadHistory = DownloadHistory.TakeLast(119).Append(Math.Max(0, value.DownloadBytesPerSecond * 8 / 1_000_000)).ToArray();
             UploadHistory = UploadHistory.TakeLast(119).Append(Math.Max(0, value.UploadBytesPerSecond * 8 / 1_000_000)).ToArray();
         }
-        var outbound = traffic?.ActiveOutbound; traffic = value;
-        if (outbound != value?.ActiveOutbound) Notify(nameof(ServerLabel));
+        var previous = traffic;
+        var outbound = previous?.ActiveOutbound; traffic = value;
+        if (outbound != value?.ActiveOutbound)
+        {
+            ResetLive(); ResetMapDestination();
+            if (liveEnvironment && Connected && value is not null && spec is { } current &&
+                (previous is not null || VpnIp != "—"))
+            {
+                VpnIp = "—";
+                _ = UpdateIpAsync(current, monitorId, lifetime.Token);
+            }
+            Notify(nameof(ServerLabel)); Notify(nameof(ActiveNode)); Notify(nameof(SelectedCountry));
+        }
         foreach (var name in new[] { nameof(DownloadRate), nameof(UploadRate), nameof(DownloadTotal), nameof(UploadTotal), nameof(DownloadHistory), nameof(UploadHistory) }) Notify(name);
     }
-    private void NotifyStatus() { foreach (var n in new[] { nameof(Connected), nameof(ConnectionBusy), nameof(ConnectLabel), nameof(StatusLabel), nameof(StatusDetail), nameof(FooterLabel), nameof(FooterMode), nameof(DownloadRate), nameof(UploadRate) }) Notify(n); StatusChanged?.Invoke(); }
-    public void Report(Exception e) { log.Write("Operation failed: " + e.GetType().Name); Banner = e switch {
+    private void NotifyStatus() { foreach (var n in new[] { nameof(MapHint), nameof(ServerLabel), nameof(ActiveNode), nameof(SelectedCountry), nameof(Connected), nameof(ConnectionBusy), nameof(ConnectLabel), nameof(StatusLabel), nameof(StatusDetail), nameof(FooterLabel), nameof(FooterMode), nameof(DownloadRate), nameof(UploadRate) }) Notify(n); StatusChanged?.Invoke(); }
+    public void Report(Exception e) => Report(e, "Operation failed");
+    internal void Report(Exception e, string operation)
+    {
+        if (e is OperationCanceledException && lifetime.IsCancellationRequested) return;
+        log.Write(operation + ": " + e.GetType().Name);
+        Banner = e switch {
         UserError => e.Message,
         OperationCanceledException or TimeoutException => T("Сервер не ответил вовремя. Проверьте интернет или выберите другой сервер.", "The server did not respond in time. Check your internet or choose another server."),
         // The tunnel started, but the HTTPS check through it failed.
@@ -941,6 +1206,7 @@ public sealed partial class MainViewModel : Observable, IDisposable
     private void OnAddress(object? sender, EventArgs e) => ScheduleNetworkCheck();
     private void ScheduleNetworkCheck(bool force = false) => Application.Current.Dispatcher.InvokeAsync(async () =>
     {
+        if (lifetime.IsCancellationRequested) return;
         localAddresses = NetworkAddresses.Read(); Notify(nameof(LocalIp)); Notify(nameof(LocalIpLabel)); Notify(nameof(LocalIpDetail));
         var currentUplink = UplinkSignature(); var changed = currentUplink != uplinkSignature; uplinkSignature = currentUplink;
         if (changed) { originChecked = default; originAttempted = default; MapOrigin = null; _ = RefreshMapOriginAsync(); }
@@ -971,7 +1237,14 @@ public sealed partial class MainViewModel : Observable, IDisposable
                 }
             }
             await connectionGate.WaitAsync(token);
-            try { if (generation == monitorId && desiredConnected && Connected) { await StopConnectionCoreAsync(reconnecting: true); if (desiredConnected) await ConnectCoreAsync(automatic: true); } }
+            try
+            {
+                if (generation == monitorId && desiredConnected && Connected)
+                {
+                    log.Write("Physical uplink changed; both health checks failed. Restarting tunnel.");
+                    await ConnectCoreAsync(restart: true, automatic: true);
+                }
+            }
             finally { connectionGate.Release(); }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -983,11 +1256,18 @@ public sealed partial class MainViewModel : Observable, IDisposable
         try
         {
             return string.Join("|", NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211)
-                .Where(n => !new[] { "tun", "tap", "vpn", "virtual", "hyper-v", "loopback", "wireguard", "zerotier", "tailscale", "hamachi" }.Any(word => (n.Name + " " + n.Description).Contains(word, StringComparison.OrdinalIgnoreCase)) && n.Name != "Bebekon")
+                .Where(n => !new[] { "tun", "tap", "vpn", "virtual", "hyper-v", "loopback", "wireguard", "zerotier", "tailscale", "hamachi", "netbird", "wt0" }.Any(word => (n.Name + " " + n.Description).Contains(word, StringComparison.OrdinalIgnoreCase)) && n.Name != "Bebekon")
                 .Select(n => (n.Id, Properties: n.GetIPProperties())).Where(n => n.Properties.GatewayAddresses.Count > 0)
                 .Select(n => n.Id + ":" + string.Join(",", n.Properties.UnicastAddresses.Select(a => a.Address.ToString()).Order())).Order());
         }
         catch (NetworkInformationException) { return ""; }
     }
-    public void Dispose() { Save(); desiredConnected = false; reconnectDelay?.Cancel(); lifetime.Cancel(); updateCancellation?.Cancel(); updater?.Dispose(); connectionAttempt?.Cancel(); scan?.Cancel(); applyDelay?.Cancel(); networkDelay?.Cancel(); SystemEvents.PowerModeChanged -= OnPower; NetworkChange.NetworkAvailabilityChanged -= OnNetwork; NetworkChange.NetworkAddressChanged -= OnAddress; }
+    public void Dispose()
+    {
+        if (lifetime.IsCancellationRequested) return;
+        Save(); desiredConnected = false; monitorId++;
+        SystemEvents.PowerModeChanged -= OnPower; NetworkChange.NetworkAvailabilityChanged -= OnNetwork; NetworkChange.NetworkAddressChanged -= OnAddress;
+        CancelReconnect(); lifetime.Cancel(); updateCancellation?.Cancel(); updater?.Dispose(); ResetLive();
+        connectionAttempt?.Dispose(); scan?.Dispose(); applyDelay?.Dispose(); networkDelay?.Dispose();
+    }
 }

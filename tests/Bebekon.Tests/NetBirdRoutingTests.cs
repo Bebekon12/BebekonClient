@@ -9,6 +9,46 @@ namespace Bebekon.Tests;
 
 public class NetBirdRoutingTests
 {
+    [Fact]
+    public void StatusOnlyIntegrationCannotRestartAnUnrelatedVpn()
+    {
+        var spec = CoreTests.Spec(settings: new Settings { EnabledIntegrations = ["netbird"] });
+        Assert.False(NetBirdRouting.RequiresLivePolicy(spec));
+        spec.Settings.KillSwitch = true;
+        Assert.True(NetBirdRouting.RequiresLivePolicy(spec));
+        spec.Settings.KillSwitch = false;
+        spec.Profile.DefaultRoute = RouteTarget.NetBird;
+        Assert.True(NetBirdRouting.RequiresLivePolicy(spec));
+        spec.Settings.EnabledIntegrations = [];
+        Assert.False(NetBirdRouting.RequiresLivePolicy(spec));
+    }
+
+    [Fact]
+    public void TransientManagementChangesDoNotRestartTheTunnelEveryMinute()
+    {
+        var changes = new NetBirdPolicyChange();
+        for (var i = 0; i < 36; i++)
+            Assert.False(changes.ShouldApplyStable("up", i % 4 == 3 ? "up" : "partial", false, false, i * 10_000L));
+        Assert.False(changes.ShouldApplyStable("up", "down", false, true, 360_000));
+        Assert.True(changes.ShouldApplyStable("up", "down", false, true, 450_000));
+        changes.Reset();
+        Assert.False(changes.ShouldApplyStable("down", "up", false, false, 460_000));
+        Assert.False(changes.ShouldApplyStable("down", "up", false, false, 600_000));
+        Assert.True(changes.ShouldApplyStable("down", "up", false, false, 750_000));
+        // Loss of an adapter that carries explicit private routes is never held by the cooldown.
+        Assert.False(changes.ShouldApplyStable("up", "down", true, true, 760_000));
+        Assert.True(changes.ShouldApplyStable("up", "down", true, true, 770_000));
+    }
+
+    [Fact]
+    public void NativeDnsOnlyIgnoresRenumberingButStillNoticesAdapterLoss()
+    {
+        var spec = CoreTests.Spec(new Profile());
+        var adapter = new NetBirdRouting("wt0", 8, 9, null, []);
+        var installed = NetBirdRouting.PolicyKey(spec, "100.64.0.5", [], adapter);
+        Assert.Equal(installed, NetBirdRouting.PolicyKey(spec, "100.64.0.7", [], adapter with { IPv4Index = 42 }));
+        Assert.NotEqual(installed, NetBirdRouting.PolicyKey(spec, null, [], null));
+    }
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

@@ -74,18 +74,23 @@ public static partial class Dialogs
             {
                 var uplink = System.Net.IPAddress.TryParse(NetworkAddresses.Read().Address, out var address) ? address : null;
                 var host = RuleValidation.SiteHost(site.Text.Trim(), dropWww: false);
-                var rows = new Dictionary<FragmentMethod?, TextBlock>();
+                // The direct control measurement uses a null method, which is not a valid dictionary key.
+                var rows = new Dictionary<FragmentMethod, TextBlock>();
+                var direct = new TextBlock();
+                TextBlock Row(FragmentMethod? variant) => variant is { } methodValue ? rows[methodValue] : direct;
                 foreach (var m in ThrottleProbe.Variants)
                 {
-                    var line = new TextBlock { Text = Label(m) + " · " + I18n.T("ожидает", "waiting"), FontSize = 12, Margin = new(0, 2, 0, 2) };
-                    line.SetResourceReference(TextBlock.ForegroundProperty, "Muted"); rows[m] = line; table.Children.Add(line);
+                    var line = m is { } variant ? rows[variant] = new TextBlock() : direct;
+                    line.Text = Label(m) + " · " + I18n.T("ожидает", "waiting");
+                    line.FontSize = 12; line.Margin = new(0, 2, 0, 2);
+                    line.SetResourceReference(TextBlock.ForegroundProperty, "Muted"); table.Children.Add(line);
                 }
                 var results = await Task.Run(() => ThrottleProbe.TestAsync(Path.Combine(AppContext.BaseDirectory, "core", "sing-box.exe"), host, uplink, 3, token,
-                    m => Application.Current.Dispatcher.Invoke(() => rows[m].Text = Label(m) + " · " + I18n.T("проверка…", "checking…"))), token);
+                    m => Application.Current.Dispatcher.Invoke(() => Row(m).Text = Label(m) + " · " + I18n.T("проверка…", "checking…"))), token);
                 foreach (var r in results)
                 {
-                    rows[r.Method].Text = Label(r.Method) + " · " + (r.Succeeded == 0 ? I18n.T("не открылся", "did not open") : $"{r.Succeeded}/{r.Attempts}, " + r.MedianMs + I18n.T(" мс", " ms"));
-                    rows[r.Method].SetResourceReference(TextBlock.ForegroundProperty, r.Works ? "Success" : r.Succeeded == 0 ? "Danger" : "Warning");
+                    Row(r.Method).Text = Label(r.Method) + " · " + (r.Succeeded == 0 ? I18n.T("не открылся", "did not open") : $"{r.Succeeded}/{r.Attempts}, " + r.MedianMs + I18n.T(" мс", " ms"));
+                    Row(r.Method).SetResourceReference(TextBlock.ForegroundProperty, r.Works ? "Success" : r.Succeeded == 0 ? "Danger" : "Warning");
                 }
                 var plain = results.First(r => r.Method is null);
                 var best = ThrottleProbe.Recommend(results);
@@ -102,8 +107,8 @@ public static partial class Dialogs
                 }
                 else
                 {
-                    verdict.Text = I18n.T($"{host} у вашего провайдера заблокирован полностью: ни один способ дробления не помог. Откройте его через VPN.",
-                        $"{host} is fully blocked by your provider: no splitting method helped. Use VPN for it.");
+                    verdict.Text = I18n.T($"Не удалось открыть {host}. Проверьте адрес и подключение или попробуйте VPN.",
+                        $"Could not open {host}. Check the address and connection or try VPN.");
                     if (routeViaVpn is not null)
                     {
                         var vpn = new Button { Content = IconText("Shield", I18n.T("Добавить правило «через VPN»", "Add a VPN rule")), Style = (Style)Application.Current.Resources["AccentButton"], MinHeight = 36, Padding = new(12, 0, 12, 0) };
@@ -190,8 +195,8 @@ public static partial class Dialogs
     {
         var window = Shell("Obhod · WinDivert", out var body);
         var hint = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = I18n.T(
-            "Выберите свою папку Obhod с general.bat и bin\\winws.exe. Профиль использует WinDivert для системного трафика, включая TCP и UDP. Запуск выполняется отдельно от подключения VPN.",
-            "Choose your Obhod folder containing general.bat and bin\\winws.exe. Profiles use WinDivert for system TCP and UDP traffic. Start a profile independently of the VPN.") };
+            "Выберите свою папку Obhod с general.bat и bin\\winws.exe / winws2.exe. Профиль использует WinDivert для системного трафика, включая TCP и UDP. Запуск выполняется отдельно от подключения VPN.",
+            "Choose your Obhod folder containing general.bat and bin\\winws.exe / winws2.exe. Profiles use WinDivert for system TCP and UDP traffic. Start a profile independently of the VPN.") };
         body.Children.Add(hint);
         var folderLabel = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new(0,12,0,4) };
         var folder = settings.ObhodFolder;
@@ -225,7 +230,7 @@ public static partial class Dialogs
         {
             var picker = new Microsoft.Win32.OpenFolderDialog { Title = I18n.T("Папка Obhod", "Obhod folder") };
             if (picker.ShowDialog(window) != true) return;
-            if (ObhodProfiles(picker.FolderName).Length == 0) throw new UserError(I18n.T("Нужны general*.bat, bin\\winws.exe и папка lists.", "Expected general*.bat, bin\\winws.exe and a lists folder."));
+            if (ObhodProfiles(picker.FolderName).Length == 0) throw new UserError(I18n.T("Нужны general*.bat, bin\\winws.exe / winws2.exe и папка lists.", "Expected general*.bat, bin\\winws.exe / winws2.exe and a lists folder."));
             settings.ObhodFolder = folder = picker.FolderName; Refresh(); save();
         });
         profiles.SelectionChanged += (_,_) => { if (profiles.SelectedItem is string name && settings.ObhodProfile != name) { settings.ObhodProfile = name; save(); } };
@@ -257,7 +262,7 @@ public static partial class Dialogs
     internal static string[] ObhodProfiles(string folder)
     {
         if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathFullyQualified(folder) || folder.StartsWith(@"\\") ||
-            !File.Exists(Path.Combine(folder,"bin","winws.exe")) || !Directory.Exists(Path.Combine(folder,"lists"))) return [];
+            (!File.Exists(Path.Combine(folder,"bin","winws.exe")) && !File.Exists(Path.Combine(folder,"bin","winws2.exe"))) || !Directory.Exists(Path.Combine(folder,"lists"))) return [];
         return Directory.GetFiles(folder,"general*.bat").Select(Path.GetFileName).OfType<string>()
             .Where(name => Regex.IsMatch(name, @"^general(?: \([\w .-]+\))?\.bat$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
             .OrderBy(name => name.Length).ThenBy(name => name, StringComparer.OrdinalIgnoreCase).ToArray();

@@ -23,6 +23,12 @@ public class AutoServerTests
         Assert.Equal("vpn", (string?)config["dns"]!["servers"]![1]!["detour"]);
     }
 
+    [Fact] public void HiddenManualSelectionIsNotInjectedIntoTheVisiblePool()
+    {
+        var hidden = Node("hidden.example"); var a = Node("first.example"); var b = Node("second.example");
+        Assert.Equal([a.Id, b.Id], ConfigGenerator.AutoServers(Spec(hidden, [a, b])).Select(s => s.Id));
+    }
+
     [Fact] public void OffOrSingleServerOrProbeKeepsPlainOutbound()
     {
         var a = Node("a.example.com"); var b = Node("b.example.com");

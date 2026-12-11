@@ -20,6 +20,7 @@ public sealed class CoreTraffic : IDisposable
     /// <summary>Recently carried domains, kept only in memory for the life of this core.</summary>
     public RecentDestinationLog Recent { get; } = new();
     private Task? loop;
+    private bool trackAuto;
     private VpnFallback.Group[] fallbackGroups = [];
     private HttpClient? fallbackController;
     public bool HasHealthyFallback => !stop.IsCancellationRequested && fallbackGroups.Any(group => group.Healthy);
@@ -29,6 +30,8 @@ public sealed class CoreTraffic : IDisposable
     {
         var document = JsonNode.Parse(config)!;
         fallbackGroups = VpnFallback.ReadGroups(document.AsObject());
+        trackAuto = document["outbounds"] is JsonArray outbounds &&
+            outbounds.Any(node => (string?)node?["tag"] == "vpn" && (string?)node?["type"] == "urltest");
         document["experimental"] ??= new JsonObject();
         document["experimental"]!["clash_api"] = new JsonObject {
             ["external_controller"] = "127.0.0.1:" + port, ["secret"] = secret,
@@ -56,21 +59,34 @@ public sealed class CoreTraffic : IDisposable
     {
         long lastUp = 0, lastDown = 0; var clock = Stopwatch.StartNew(); var lastTime = clock.Elapsed.TotalSeconds;
         string? active = null; var tick = 0;
+        var connections = new Uri($"http://127.0.0.1:{port}/connections");
+        var groupUri = new Uri($"http://127.0.0.1:{port}/proxies/vpn");
         while (!stop.IsCancellationRequested)
         {
             try
             {
-                using var response = await http.GetAsync("http://127.0.0.1:" + port + "/connections", stop.Token);
+                using var response = await http.GetAsync(connections, stop.Token);
                 response.EnsureSuccessStatusCode();
-                using var data = JsonDocument.Parse(await response.Content.ReadAsStringAsync(stop.Token));
-                var up = data.RootElement.GetProperty("uploadTotal").GetInt64();
-                var down = data.RootElement.GetProperty("downloadTotal").GetInt64();
+                // HttpClient already buffered and bounded the response. Parse its UTF-8 bytes
+                // directly instead of materializing a new UTF-16 connection list each second.
+                await using var body = await response.Content.ReadAsStreamAsync(stop.Token);
+                using var data = await JsonDocument.ParseAsync(body, cancellationToken: stop.Token);
+                if (!TryReadTotals(data.RootElement, out var up, out var down)) throw new JsonException("Invalid traffic totals.");
                 Recent.Observe(data.RootElement, DateTimeOffset.UtcNow);
-                // Auto mode: which server the urltest group currently uses (only a tag, never addresses).
-                if (tick++ % 5 == 0)
+                if (trackAuto && tick++ % 5 == 0)
                 {
-                    using var group = await http.GetAsync("http://127.0.0.1:" + port + "/proxies/vpn", stop.Token);
-                    if (group.IsSuccessStatusCode) { using var g = JsonDocument.Parse(await group.Content.ReadAsStringAsync(stop.Token)); active = g.RootElement.TryGetProperty("now", out var now) && now.GetString() is { } tag && tag.StartsWith("auto-", StringComparison.Ordinal) && tag.Length <= 12 ? tag : null; }
+                    try
+                    {
+                        using var group = await http.GetAsync(groupUri, stop.Token);
+                        if (group.IsSuccessStatusCode)
+                        {
+                            using var g = JsonDocument.Parse(await group.Content.ReadAsStringAsync(stop.Token));
+                            active = g.RootElement.TryGetProperty("now", out var now) && now.ValueKind == JsonValueKind.String &&
+                                now.GetString() is { Length: <= 12 } tag && tag.StartsWith("auto-", StringComparison.Ordinal) ? tag : null;
+                        }
+                    }
+                    catch (Exception e) when (e is HttpRequestException or JsonException or IOException or OperationCanceledException or InvalidOperationException)
+                    { /* Outbound metadata is optional. Still publish this sample. */ }
                 }
                 var time = clock.Elapsed.TotalSeconds; var elapsed = time - lastTime;
                 Volatile.Write(ref snapshot, new TrafficSnapshot(
@@ -82,6 +98,14 @@ public sealed class CoreTraffic : IDisposable
             catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException or IOException or InvalidOperationException or ObjectDisposedException) { }
             try { await Task.Delay(1000, stop.Token); } catch (OperationCanceledException) { break; }
         }
+    }
+    internal static bool TryReadTotals(JsonElement root, out long upload, out long download)
+    {
+        upload = download = 0;
+        return root.ValueKind == JsonValueKind.Object &&
+            root.TryGetProperty("uploadTotal", out var up) && up.ValueKind == JsonValueKind.Number &&
+            root.TryGetProperty("downloadTotal", out var down) && down.ValueKind == JsonValueKind.Number &&
+            up.TryGetInt64(out upload) && upload >= 0 && down.TryGetInt64(out download) && download >= 0;
     }
     public void Dispose() { stop.Cancel(); http.Dispose(); fallbackController?.Dispose(); Volatile.Write(ref snapshot, null); }
 }

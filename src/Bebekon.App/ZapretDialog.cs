@@ -10,22 +10,29 @@ public static partial class Dialogs
     /// </summary>
     internal static void ZapretSettings(MainViewModel vm)
     {
-        var w = Shell("Zapret · " + I18n.T("обход блокировок без VPN", "bypass without VPN"), out var body); w.Width = 640;
+        var w = Shell(I18n.T("Zapret · профили и списки", "Zapret · profiles and lists"), out var body);
+        w.Width = 650;
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, FontWeight = FontWeights.SemiBold };
+        var detail = MutedText(""); detail.Margin = new(0, 5, 0, 0);
+        var badge = new Border { CornerRadius = new(12), Padding = new(14), Margin = new(0, 0, 0, 12) };
+        badge.SetResourceReference(Border.BackgroundProperty, "AccentSoft");
+        var details = new StackPanel(); details.Children.Add(status); details.Children.Add(detail);
+        badge.Child = details; body.Children.Add(badge);
+        var buttons = new WrapPanel { Margin = new(0, 0, 0, 8) };
+        var import = new Button { Content = IconText("Folder", I18n.T("Выбрать папку…", "Choose folder…")), Margin = new(0, 0, 8, 0) };
+        var reuse = new Button { Content = IconText("Refresh", I18n.T("Обновить из этой папки", "Refresh from this folder")) };
+        buttons.Children.Add(import); buttons.Children.Add(reuse); body.Children.Add(buttons);
+        var source = MutedText(""); source.TextTrimming = TextTrimming.CharacterEllipsis;
+        source.TextWrapping = TextWrapping.NoWrap; source.Margin = new(0, 7, 0, 12);
+        body.Children.Add(source);
         body.Children.Add(MutedText(I18n.T(
-            "zapret (winws + WinDivert) подменяет начало соединений на уровне сетевой карты, поэтому YouTube и Discord открываются напрямую, без VPN. Bebekon запускает его через свою службу, сам исключает адреса ваших VPN-серверов и выключает собственное «Обход замедления», чтобы они не мешали друг другу. Сайты, которые должны работать через zapret, оставьте в правилах «Direct».",
-            "zapret (winws + WinDivert) rewrites the start of connections at the network adapter, so YouTube and Discord open directly without VPN. Bebekon runs it through its helper, excludes your VPN servers itself and turns off its own splitting so they don't interfere. Keep the sites zapret should handle on Direct in your rules.")));
-        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, FontWeight = FontWeights.SemiBold, Margin = new(0, 0, 0, 8) };
-        body.Children.Add(status);
-
-        // Source folder.
-        var import = new Button { Content = IconText("Folder", I18n.T("Импортировать папку zapret…", "Import zapret folder…")), MinHeight = 40 };
-        body.Children.Add(import);
-        body.Children.Add(MutedText(I18n.T("Нужна папка с general*.bat, bin\\winws.exe и lists — например, flowseal/zapret-discord-youtube. Windows один раз спросит права администратора: Bebekon копирует zapret в защищённую папку службы и запускает только эту копию.",
-            "A folder with general*.bat, bin\\winws.exe and lists — e.g. flowseal/zapret-discord-youtube. Windows asks for administrator rights once: Bebekon copies zapret into the helper's protected folder and runs only that copy.")));
+            "Поддерживаются Zapret и Zapret 2. Выберите папку с bin, lists и general*.bat. Для Zapret 2 нужна также папка lua. После проверки Windows запросит разрешение на импорт защищённой копии.",
+            "Choose a Zapret or Zapret 2 folder with bin, lists and general*.bat. Zapret 2 also needs lua. Windows will ask for permission to import a protected copy after validation.")));
 
         // Profile.
         body.Children.Add(new TextBlock { Text = I18n.T("Профиль", "Profile"), FontWeight = FontWeights.SemiBold, Margin = new(0, 6, 0, 6) });
-        var profiles = new ComboBox { MinHeight = 40 };
+        var profiles = new ComboBox { MinHeight = 40, IsTextSearchEnabled = true, MaxDropDownHeight = 300 };
+        System.Windows.Automation.AutomationProperties.SetName(profiles, I18n.T("Профиль Zapret", "Zapret profile"));
         var summary = MutedText(""); summary.Margin = new(0, 6, 0, 0);
         body.Children.Add(profiles); body.Children.Add(summary);
 
@@ -45,48 +52,97 @@ public static partial class Dialogs
         var verdict = new TextBlock { TextWrapping = TextWrapping.Wrap, FontWeight = FontWeights.SemiBold, Margin = new(0, 8, 0, 0) }; search.Children.Add(verdict);
 
         // Lists.
-        var lists = new WrapPanel { Margin = new(0, 10, 0, 0) }; body.Children.Add(lists);
+        var lists = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2, Margin = new(0, 10, 0, 0) }; body.Children.Add(lists);
         var error = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new(0, 6, 0, 0) }; error.SetResourceReference(TextBlock.ForegroundProperty, "Danger"); body.Children.Add(error);
 
+        CancellationTokenSource? searching = null;
+        bool importing = false, changing = false, rendering = false;
+        string folder = vm.Settings.ObhodFolder ?? "";
         void Show()
         {
+            rendering = true;
             var state = vm.ZapretState;
             status.Text = vm.ZapretSummary;
             status.SetResourceReference(TextBlock.ForegroundProperty, state is { Running: true } ? "Success" : state?.Error is not null ? "Warning" : "Text");
             var names = state?.Profiles ?? []; var notes = state?.Summaries ?? [];
+            detail.Text = state?.Imported is { } time
+                ? I18n.T($"Профилей: {names.Length} · Импорт {time.LocalDateTime:dd.MM.yyyy HH:mm}", $"{names.Length} profiles · Imported {time.LocalDateTime:dd.MM.yyyy HH:mm}")
+                : I18n.T("Работает отдельно от VPN. Для сайтов по правилам выберите Direct.", "Runs separately from VPN. Use Direct for the relevant sites.");
             profiles.Items.Clear();
             for (var i = 0; i < names.Length; i++) profiles.Items.Add(new ComboBoxItem { Content = names[i], Tag = i < notes.Length ? notes[i] : "" });
             profiles.SelectedItem = profiles.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (string)i.Content == vm.Settings.ZapretProfile) ?? profiles.Items.OfType<ComboBoxItem>().FirstOrDefault();
-            profiles.IsEnabled = run.IsEnabled = names.Length > 0;
-            lists.IsEnabled = state?.Installed == true;
-            import.Content = IconText("Folder", state?.Installed == true ? I18n.T("Обновить из папки zapret…", "Update from zapret folder…") : I18n.T("Импортировать папку zapret…", "Import zapret folder…"));
+            summary.Text = profiles.SelectedItem is ComboBoxItem picked ? (string)picked.Tag : "";
+            var available = !importing && !changing && searching is null;
+            run.IsEnabled = !importing && !changing && names.Length > 0;
+            sites.IsEnabled = available;
+            profiles.IsEnabled = available && names.Length > 0;
+            lists.IsEnabled = available && state?.Installed == true;
+            import.IsEnabled = available;
+            reuse.IsEnabled = available;
+            reuse.Visibility = source.Visibility = string.IsNullOrWhiteSpace(folder) ? Visibility.Collapsed : Visibility.Visible;
+            reuse.Content = IconText("Refresh", state?.Installed == true
+                ? I18n.T("Обновить из этой папки", "Refresh from this folder")
+                : I18n.T("Проверить и импортировать", "Check and import"));
+            source.Text = folder; source.ToolTip = folder;
+            rendering = false;
         }
         profiles.SelectionChanged += async (_, _) =>
         {
-            if (profiles.SelectedItem is not ComboBoxItem item) return;
-            summary.Text = I18n.T("Как работает: ", "How it works: ") + item.Tag;
+            if (rendering || changing || profiles.SelectedItem is not ComboBoxItem item) return;
+            summary.Text = (string)item.Tag;
             var name = (string)item.Content;
             if (name == vm.Settings.ZapretProfile) return;
-            vm.Settings.ZapretProfile = name;
-            try { error.Text = ""; if (vm.ZapretEnabled) await vm.ApplyZapretAsync(); Show(); }
+            try { error.Text = ""; changing = true; profiles.IsEnabled = run.IsEnabled = import.IsEnabled = reuse.IsEnabled = lists.IsEnabled = false; await vm.SelectZapretProfileAsync(name); }
             catch (UserError e) { error.Text = e.Message; }
+            finally { changing = false; Show(); }
         };
+        async Task ImportFolderAsync(string chosen)
+        {
+            if (importing || changing || searching is not null) return;
+            try
+            {
+                error.Text = ""; importing = true; Show();
+                status.Text = I18n.T("Проверяем файлы и профили…", "Checking files and profiles…");
+                var compatible = await Task.Run(() => Zapret.ReadProfiles(chosen).Select(p => p.Profile).ToArray());
+                if (compatible.Length == 0) throw new UserError(I18n.T("Нет совместимых профилей. Проверьте bin, lists, lua и general*.bat.", "No compatible profiles. Check bin, lists, lua and general*.bat."));
+                if (!w.IsVisible) return;
+                var kind = compatible.Any(p => p.Executable == "winws2.exe") ? "Zapret 2" : "Zapret";
+                if (!Confirm(I18n.T($"Импортировать {kind}?", $"Import {kind}?"),
+                    I18n.T($"Совместимых профилей: {compatible.Length}. Импортируйте только доверенную сборку. Служба запускает её с системными правами.",
+                           $"{compatible.Length} compatible profiles. Only import a trusted package. The helper runs it with system privileges.") + Environment.NewLine + chosen)) return;
+                status.Text = I18n.T("Импортируем защищённую копию…", "Importing a protected copy…");
+                await vm.ImportZapretAsync(chosen);
+                folder = chosen;
+            }
+            catch (UserError e) { error.Text = e.Message; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+            { error.Text = I18n.T("Не удалось прочитать папку. Проверьте доступ и подключение диска.", "Could not read the folder. Check drive availability and access."); }
+            finally { importing = false; Show(); }
+        }
         import.Click += async (_, _) =>
         {
-            var picker = new Microsoft.Win32.OpenFolderDialog { Title = I18n.T("Папка zapret", "zapret folder") };
-            if (Path.IsPathFullyQualified(vm.Settings.ObhodFolder ?? "") && Directory.Exists(vm.Settings.ObhodFolder)) picker.InitialDirectory = vm.Settings.ObhodFolder;
-            if (picker.ShowDialog(w) != true) return;
-            try { error.Text = ""; import.IsEnabled = false; await vm.ImportZapretAsync(picker.FolderName); Show(); }
-            catch (UserError e) { error.Text = e.Message; }
-            finally { import.IsEnabled = true; }
+            var picker = new Microsoft.Win32.OpenFolderDialog { Title = I18n.T("Папка Zapret или Zapret 2", "Zapret or Zapret 2 folder") };
+            if (Path.IsPathFullyQualified(folder) && Directory.Exists(folder)) picker.InitialDirectory = folder;
+            if (picker.ShowDialog(w) == true) await ImportFolderAsync(picker.FolderName);
         };
-        CancellationTokenSource? searching = null;
+        reuse.Click += async (_, _) => await ImportFolderAsync(folder);
+        if (folder.Length == 0 && RenderObserver is null)
+        {
+            w.Loaded += async (_, _) =>
+            {
+                var detected = await Task.Run(() => DriveInfo.GetDrives()
+                    .Where(d => d.DriveType == DriveType.Fixed).Select(d => Path.Combine(d.RootDirectory.FullName, "ZAPRET2"))
+                    .FirstOrDefault(d => File.Exists(Path.Combine(d, "bin", "winws2.exe"))));
+                if (w.IsVisible && !importing && !changing && searching is null && folder.Length == 0 && detected is not null)
+                { folder = detected; Show(); }
+            };
+        }
         w.Closed += (_, _) => searching?.Cancel();
         run.Click += async (_, _) =>
         {
             if (searching is not null) { searching.Cancel(); return; }
             vm.Settings.ZapretSites = sites.Text.Trim();
-            searching = new(); results.Children.Clear(); verdict.Text = ""; error.Text = "";
+            searching = new(); Show(); results.Children.Clear(); verdict.Text = ""; error.Text = "";
             run.Content = IconText("Close", I18n.T("Остановить", "Stop"));
             var rows = new Dictionary<string, TextBlock>();
             try

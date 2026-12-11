@@ -20,7 +20,12 @@ public sealed class CoreProcess : IDisposable
     public bool Running { get { lock (stopGate) return process is { HasExited: false }; } }
     public int? Pid { get { lock (stopGate) return process is { HasExited: false } p ? p.Id : null; } }
     private static TaskCompletionSource NewReady() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public CoreProcess(string executable, SafeLog log, bool xray = false, bool trustTunnel = false) { this.executable = executable; this.log = log; this.xray = xray; this.trustTunnel = trustTunnel; }
+    public CoreProcess(string executable, SafeLog log, bool xray = false, bool trustTunnel = false)
+    {
+        this.executable = OperatingSystem.IsLinux() && executable.EndsWith(".exe", StringComparison.Ordinal)
+            ? executable[..^4] : executable;
+        this.log = log; this.xray = xray; this.trustTunnel = trustTunnel;
+    }
     public async Task ValidateAsync(string config, CancellationToken ct)
     {
         if (!File.Exists(executable)) throw new UserError("Ядро VPN отсутствует. Переустановите приложение.");
@@ -41,14 +46,17 @@ public sealed class CoreProcess : IDisposable
         lock (stopGate)
         {
         if (disposed) throw new UserError("Подключение остановлено.");
-        job = Native.CreateJobObject(IntPtr.Zero, null);
-        var limit = new Native.JobInfo(); limit.Basic.LimitFlags = 0x2000;
-        if (job == IntPtr.Zero || !Native.SetInformationJobObject(job, 9, ref limit, (uint)Marshal.SizeOf<Native.JobInfo>())) { Dispose(); throw new UserError("Не удалось создать безопасный процесс ядра."); }
+        if (OperatingSystem.IsWindows())
+        {
+            job = Native.CreateJobObject(IntPtr.Zero, null);
+            var limit = new Native.JobInfo(); limit.Basic.LimitFlags = 0x2000;
+            if (job == IntPtr.Zero || !Native.SetInformationJobObject(job, 9, ref limit, (uint)Marshal.SizeOf<Native.JobInfo>())) { Dispose(); throw new UserError("Не удалось создать безопасный процесс ядра."); }
+        }
         process = new Process { StartInfo = Info("run", config), EnableRaisingEvents = true };
         process.Exited += (_, _) => { ready.TrySetException(new UserError("Ядро завершилось при подключении.")); Exited?.Invoke(); };
         process.OutputDataReceived += OnOutput; process.ErrorDataReceived += OnOutput;
         process.Start();
-        if (!Native.AssignProcessToJobObject(job, process.Handle)) { Stop(); throw new UserError("Не удалось привязать процесс ядра."); }
+        if (OperatingSystem.IsWindows() && !Native.AssignProcessToJobObject(job, process.Handle)) { Stop(); throw new UserError("Не удалось привязать процесс ядра."); }
         assignedToJob = true;
         process.BeginOutputReadLine(); process.BeginErrorReadLine();
         }
@@ -70,6 +78,12 @@ public sealed class CoreProcess : IDisposable
     private ProcessStartInfo Info(string command, string config)
     {
         var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(executable)! };
+        if (OperatingSystem.IsLinux())
+        {
+            info.FileName = Path.Combine(info.WorkingDirectory, "probe-child");
+            info.ArgumentList.Add(Environment.ProcessId.ToString());
+            info.ArgumentList.Add(executable);
+        }
         if (!trustTunnel) { info.ArgumentList.Add(xray ? "run" : command); if (xray && command == "check") info.ArgumentList.Add("-test"); }
         info.ArgumentList.Add(trustTunnel ? "--config" : xray ? "-config" : "-c"); info.ArgumentList.Add(config); return info;
     }
