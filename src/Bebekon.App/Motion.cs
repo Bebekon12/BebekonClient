@@ -1,6 +1,3 @@
-using System.Runtime.CompilerServices;
-using System.Windows.Controls.Primitives;
-using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 
@@ -8,13 +5,27 @@ namespace Bebekon.App;
 /// <summary>Short interaction animations. No idle timer, and reduced motion is respected.</summary>
 public static class Motion
 {
-    private sealed class State { public ScaleTransform Scale { get; } = new(); }
-    private static readonly ConditionalWeakTable<FrameworkElement, State> States = new();
     private static readonly List<WeakReference<FrameworkElement>> Elements = [];
     public static bool Enabled => ThemeManager.Animations && SystemParameters.ClientAreaAnimation;
-    public static readonly DependencyProperty InteractiveProperty = DependencyProperty.RegisterAttached("Interactive", typeof(bool), typeof(Motion), new PropertyMetadata(false, InteractiveChanged));
-    public static void SetInteractive(DependencyObject obj, bool value) => obj.SetValue(InteractiveProperty, value);
-    public static bool GetInteractive(DependencyObject obj) => (bool)obj.GetValue(InteractiveProperty);
+    // A non-interactive overlay fades independently of the hit area, text and focus ring.
+    public static readonly DependencyProperty HighlightProperty = DependencyProperty.RegisterAttached(
+        "Highlight", typeof(double), typeof(Motion), new PropertyMetadata(0d, HighlightChanged));
+    public static void SetHighlight(DependencyObject obj, double value) => obj.SetValue(HighlightProperty, value);
+    public static double GetHighlight(DependencyObject obj) => (double)obj.GetValue(HighlightProperty);
+    private static void HighlightChanged(DependencyObject obj, DependencyPropertyChangedEventArgs args)
+    {
+        if (obj is not Border wash) return;
+        var target = (double)args.NewValue;
+        var from = wash.Opacity;
+        var animate = Enabled && wash.IsVisible && wash.IsLoaded && Math.Abs(from - target) > .001;
+        wash.BeginAnimation(UIElement.OpacityProperty, animate ? Tween(from, target, target == 0 ? 190 : 150) : null);
+        wash.Opacity = target;
+    }
+
+    public static readonly DependencyProperty SwitchOnProperty = DependencyProperty.RegisterAttached(
+        "SwitchOn", typeof(bool), typeof(Motion), new PropertyMetadata(false, (d, _) => Slide((Control)d, true)));
+    public static void SetSwitchOn(DependencyObject obj, bool value) => obj.SetValue(SwitchOnProperty, value);
+    public static bool GetSwitchOn(DependencyObject obj) => (bool)obj.GetValue(SwitchOnProperty);
     public static readonly DependencyProperty SlidingSwitchProperty = DependencyProperty.RegisterAttached("SlidingSwitch", typeof(bool), typeof(Motion), new PropertyMetadata(false, SwitchChanged));
     public static void SetSlidingSwitch(DependencyObject obj, bool value) => obj.SetValue(SlidingSwitchProperty, value);
     public static bool GetSlidingSwitch(DependencyObject obj) => (bool)obj.GetValue(SlidingSwitchProperty);
@@ -31,64 +42,52 @@ public static class Motion
         }
         Elements.Add(new(element));
     }
-    private static void InteractiveChanged(DependencyObject obj, DependencyPropertyChangedEventArgs args)
+    private static DoubleAnimation Tween(double from, double to, int duration) => new(from, to, TimeSpan.FromMilliseconds(duration)) { EasingFunction = new SineEase { EasingMode = EasingMode.EaseOut }, FillBehavior = FillBehavior.Stop };
+    private static void SwitchChanged(DependencyObject obj, DependencyPropertyChangedEventArgs args)
     {
-        if (obj is not FrameworkElement element) return;
+        if (obj is not Control control) return;
         if ((bool)args.NewValue)
         {
-            var state = States.GetValue(element, _ => new()); element.RenderTransform = state.Scale; element.RenderTransformOrigin = new(.5, .5);
-            Track(element); element.MouseEnter += Hover; element.MouseLeave += Hover;
-            element.PreviewMouseLeftButtonDown += Press; element.PreviewMouseLeftButtonUp += Press;
-            element.LostMouseCapture += Hover; element.Unloaded += Unload;
+            Track(control);
+            control.Loaded += Sync;
+            control.Unloaded += Sync;
         }
         else
         {
-            element.MouseEnter -= Hover; element.MouseLeave -= Hover; element.PreviewMouseLeftButtonDown -= Press; element.PreviewMouseLeftButtonUp -= Press;
-            element.LostMouseCapture -= Hover; element.Unloaded -= Unload; Reset(element);
+            control.Loaded -= Sync;
+            control.Unloaded -= Sync;
+            Slide(control, false);
         }
     }
-    private static void Hover(object sender, MouseEventArgs args) => Scale((FrameworkElement)sender, ((FrameworkElement)sender).IsMouseOver ? 1.012 : 1);
-    private static void Press(object sender, MouseButtonEventArgs args) => Scale((FrameworkElement)sender, args.ButtonState == MouseButtonState.Pressed ? .975 : ((FrameworkElement)sender).IsMouseOver ? 1.012 : 1);
-    private static void Scale(FrameworkElement element, double target)
+
+    private static void Sync(object sender, RoutedEventArgs args) => Slide((Control)sender, false);
+    private static void Slide(Control control, bool animate)
     {
-        if (!States.TryGetValue(element, out var state)) return;
-        var from = state.Scale.ScaleX; state.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, null); state.Scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-        state.Scale.ScaleX = state.Scale.ScaleY = Enabled && element.IsEnabled ? target : 1;
-        if (!Enabled || !element.IsEnabled) return;
-        state.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, Tween(from, target, 150)); state.Scale.BeginAnimation(ScaleTransform.ScaleYProperty, Tween(from, target, 150));
+        var target = GetSwitchOn(control) ? 20d : 0d;
+        var from = GetSwitchOffset(control);
+        var move = animate && control.IsLoaded && control.IsVisible && Enabled && from != target;
+        control.BeginAnimation(SwitchOffsetProperty, move ? Tween(from, target, 195) : null);
+        SetSwitchOffset(control, target);
+        if (!move && control.IsLoaded) MoveThumb(control, target);
     }
-    private static DoubleAnimation Tween(double from, double to, int duration) => new(from, to, TimeSpan.FromMilliseconds(duration)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }, FillBehavior = FillBehavior.Stop };
-    private static void SwitchChanged(DependencyObject obj, DependencyPropertyChangedEventArgs args)
-    {
-        if (obj is not ToggleButton button) return;
-        if ((bool)args.NewValue) { Track(button); button.Checked += Toggle; button.Unchecked += Toggle; button.Loaded += Toggle; button.Unloaded += Unload; }
-        else { button.Checked -= Toggle; button.Unchecked -= Toggle; button.Loaded -= Toggle; button.Unloaded -= Unload; Reset(button); }
-    }
-    private static void Toggle(object sender, RoutedEventArgs args)
-    {
-        var button = (ToggleButton)sender; var from = GetSwitchOffset(button); var target = button.IsChecked == true ? 20d : 0d;
-        if (args.RoutedEvent == FrameworkElement.LoadedEvent)
-        {
-            button.ApplyTemplate();
-            MoveThumb(button, target);
-        }
-        button.BeginAnimation(SwitchOffsetProperty, null); SetSwitchOffset(button, target);
-        if (button.IsLoaded && Enabled && args.RoutedEvent != FrameworkElement.LoadedEvent) button.BeginAnimation(SwitchOffsetProperty, Tween(from, target, 180));
-    }
+
     private static void OffsetChanged(DependencyObject obj, DependencyPropertyChangedEventArgs args)
-    { if (obj is ToggleButton button) MoveThumb(button, (double)args.NewValue); }
-    private static void MoveThumb(ToggleButton button, double offset)
     {
-        if (button.Template?.FindName("Thumb", button) is not FrameworkElement thumb) return;
-        Canvas.SetLeft(thumb, 3 + offset);
+        if (obj is Control control && control.IsLoaded) MoveThumb(control, (double)args.NewValue);
     }
-    private static void Unload(object sender, RoutedEventArgs args) => Reset((FrameworkElement)sender);
-    private static void Reset(FrameworkElement element)
+    private static void MoveThumb(Control control, double offset)
     {
-        if (States.TryGetValue(element, out var state)) { state.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, null); state.Scale.BeginAnimation(ScaleTransform.ScaleYProperty, null); state.Scale.ScaleX = state.Scale.ScaleY = 1; }
-        if (GetSlidingSwitch(element) && element is ToggleButton toggle) { toggle.BeginAnimation(SwitchOffsetProperty, null); SetSwitchOffset(toggle, toggle.IsChecked == true ? 20d : 0d); }
+        if (control.Template?.FindName("Thumb", control) is not FrameworkElement thumb) return;
+        if (thumb.RenderTransform is not TranslateTransform { IsFrozen: false } slide)
+            thumb.RenderTransform = slide = new TranslateTransform();
+        slide.X = offset;
+        if (control.Template.FindName("OnTrack", control) is Border track) track.Opacity = offset / 20;
     }
-    internal static void ResetAll() { foreach (var reference in Elements) if (reference.TryGetTarget(out var element)) Reset(element); }
+    internal static void ResetAll()
+    {
+        foreach (var reference in Elements)
+            if (reference.TryGetTarget(out var element) && element is Control control) Slide(control, false);
+    }
     internal static void Reveal(FrameworkElement element, int delay = 0)
     {
         element.BeginAnimation(UIElement.OpacityProperty, null);

@@ -127,6 +127,7 @@ internal static class SmokeHarness
         vm.LatencyIndex = 1;
         foreach (var (node, ms) in vm.Data.Servers.Zip(new long?[] { 25, 125, 310, 68, 91, 165, 240, null, 80 })) { node.LatencyMs = ms; node.Latency = ms is null ? "—" : ms + " ms"; }
         report.Add("Bundled flags, HTTPS GET default and four-method scan/navigation cancellation passed.");
+        window.ShowWindow();
         foreach (var page in new[] { "Home", "Servers", "Rules", "Subscriptions", "Settings" })
         {
             vm.Go(page); await vm.StopScansAsync(); await Task.Delay(300); window.UpdateLayout();
@@ -198,7 +199,7 @@ internal static class SmokeHarness
             await Task.Delay(400); window.UpdateLayout(); Capture(window, "Settings-" + category);
             if (!Descendants(settings).OfType<CheckBox>().Any(Motion.GetSlidingSwitch)) throw new InvalidOperationException("Settings switch style must enable sliding motion.");
             foreach (var toggle in Descendants(settings).OfType<CheckBox>().Where(Motion.GetSlidingSwitch))
-                if (toggle.Template.FindName("Thumb", toggle) is not FrameworkElement thumb || Canvas.GetLeft(thumb) != (toggle.IsChecked == true ? 23 : 3)) throw new InvalidOperationException("Initial switch thumb must reflect its checked state.");
+                if (toggle.Template.FindName("Thumb", toggle) is not FrameworkElement thumb || thumb.RenderTransform is not TranslateTransform slide || slide.X != (toggle.IsChecked == true ? 20 : 0)) throw new InvalidOperationException("Initial switch thumb must reflect its checked state.");
         }
         var originalAccent = vm.AccentColor;
         Descendants(settings).OfType<RadioButton>().Single(r => r.Tag as string == "Updates").IsChecked = true;
@@ -222,7 +223,7 @@ internal static class SmokeHarness
         await Task.Delay(250);
         foreach (var toggle in Descendants(settings).OfType<CheckBox>().Where(Motion.GetSlidingSwitch))
         {
-            if (toggle.Template.FindName("Thumb", toggle) is not FrameworkElement thumb || Canvas.GetLeft(thumb) != (toggle.IsChecked == true ? 23 : 3)) throw new InvalidOperationException("Switch thumb must reflect its actual checked state.");
+            if (toggle.Template.FindName("Thumb", toggle) is not FrameworkElement thumb || thumb.RenderTransform is not TranslateTransform slide || slide.X != (toggle.IsChecked == true ? 20 : 0)) throw new InvalidOperationException("Switch thumb must reflect its actual checked state.");
         }
         report.Add("Live accent palettes, OLED and reduced-motion switch behavior passed.");
         vm.SidebarCollapsed = true; await Task.Delay(300);
@@ -514,9 +515,27 @@ internal static class SmokeHarness
         vm.Go("Home"); await vm.StopScansAsync(); window.UpdateLayout();
         foreach (var (node, ms) in vm.Data.Servers.Zip(new long?[] { 25, 125, 310, 68, 91, 165, 240, null, 80 })) { node.LatencyMs = ms; node.Latency = ms is null ? "—" : ms + " ms"; }
         var home = Descendants(window).OfType<HomeView>().Single();
-        var orbit = (RotateTransform)home.FindName("Orbit"); var shift = (TranslateTransform)home.FindName("SpeedShift");
+        var orbit = (RotateTransform)home.FindName("Orbit"); var runner = (SnowRunner)home.FindName("HeroMascot");
+        var vpn = (Button)home.FindName("HomeVpnControl");
+        var indicator = (Control)home.FindName("HomeVpnControlSwitch");
+        var bird = (Control)home.FindName("HomeBirdControlSwitch");
+        var wash = (Border)vpn.Template.FindName("HoverWash", vpn);
+        if (runner.IsRunning || Motion.GetSwitchOffset(indicator) != 0 || !Motion.GetSwitchOn(bird))
+            throw new InvalidOperationException("NetBird alone must not trigger the runner.");
+        var startPoint = indicator.TranslatePoint(default, home);
+        Motion.SetHighlight(wash, .095);
+        await Task.Delay(65);
+        var intermediate = wash.Opacity;
+        Motion.SetHighlight(wash, 0);
+        if (Math.Abs(wash.Opacity - intermediate) > .02) throw new InvalidOperationException("A hover reversal must retain the current opacity.");
+        await Task.Delay(230);
+        if (wash.Opacity != 0 || indicator.TranslatePoint(default, home) != startPoint || !vpn.RenderTransform.Value.IsIdentity)
+            throw new InvalidOperationException("The switch panel moved during a hover.");
+        wash.ClearValue(Motion.HighlightProperty);
         Set(vm, nameof(vm.State), ConnectionState.Connecting);
-        await Task.Delay(180); window.UpdateLayout(); Capture(window, "Home-Connecting");
+        await Task.Delay(180);
+        if (runner.IsRunning) throw new InvalidOperationException("Connection pending must not animate the mascot.");
+        window.UpdateLayout(); Capture(window, "Home-Connecting");
         if (Motion.Enabled && !orbit.HasAnimatedProperties) throw new InvalidOperationException($"Connecting must show a moving progress indicator: loaded={home.IsLoaded}, visible={home.IsVisible}, window={window.WindowState}, modal={Dialogs.ModalOpen}, overlay={vm.UpdateOverlayOpen}, busy={vm.ConnectionBusy}, context={home.DataContext?.GetType().Name}, subscribed={typeof(HomeView).GetField("vm", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(home) is MainViewModel}.");
         Set(vm, nameof(vm.State), ConnectionState.Connected); Set(vm, nameof(vm.VpnIp), "203.0.113.42"); Set(vm, nameof(vm.Session), "00:16:42");
         TrafficSnapshot? sample = null;
@@ -531,26 +550,51 @@ internal static class SmokeHarness
         await Task.Delay(200); window.UpdateLayout();
         foreach (var chart in Descendants(home).OfType<TrafficChart>())
             if (chart.Samples?.Count != 120 || chart.ActualWidth <= 0 || chart.ActualHeight <= 0) throw new InvalidOperationException("Traffic charts must display their measured direction.");
-        if (Motion.Enabled && (!shift.HasAnimatedProperties || orbit.HasAnimatedProperties)) throw new InvalidOperationException("Connected motion must replace the loading spinner.");
-        var runner = (SnowRunner)home.FindName("HeroMascot");
-        if (Motion.Enabled && !runner.IsRunning) throw new InvalidOperationException("The running mascot must animate when Home is visible.");
+        if (Motion.Enabled)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            while (!runner.IsRunning) await Task.Delay(20, timeout.Token);
+            var firstPose = runner.CurrentPose;
+            // Rendering can start a few compositor ticks after a cold atlas load.
+            var elapsed = Stopwatch.StartNew();
+            while (runner.IsRunning && firstPose == runner.CurrentPose && elapsed.ElapsedMilliseconds < 2500)
+                await Task.Delay(35);
+            if (!runner.IsRunning || firstPose == runner.CurrentPose || orbit.HasAnimatedProperties)
+                throw new InvalidOperationException($"Runner must advance after connection. Active={runner.IsRunning}, visible={runner.IsVisible}, state={window.WindowState}, spinner={orbit.HasAnimatedProperties}, changed={firstPose != runner.CurrentPose}.");
+            await Task.Delay(65);
+        }
+        if (Motion.GetSwitchOffset(indicator) != 20 || indicator.TranslatePoint(default, home) != startPoint)
+            throw new InvalidOperationException("The VPN switch must turn on without moving the panel.");
         Capture(window, "Home-Connected");
         var oldWidth = window.Width; var oldHeight = window.Height;
         window.Width = window.MinWidth; window.Height = window.MinHeight; window.UpdateLayout(); Capture(window, "Home-Connected-Minimum");
+        var label = Descendants(vpn).OfType<TextBlock>().Single(t => t.Text == "Bebekon VPN");
+        var measure = new TextBlock { Text = label.Text, FontFamily = label.FontFamily, FontWeight = label.FontWeight, FontSize = label.FontSize };
+        measure.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        if (label.ActualWidth + 1 < measure.DesiredSize.Width) throw new InvalidOperationException("VPN label clipped in compact dashboard.");
         var connect = (Button)home.FindName("ConnectPower");
         if (connect.ActualWidth < 148 || Math.Abs(connect.ActualWidth - connect.ActualHeight) > .1) throw new InvalidOperationException("The primary action must remain a large circle at minimum size.");
         I18n.Set("English"); window.UpdateLayout(); Capture(window, "Home-English-Minimum"); I18n.Set("Русский");
         window.Width = oldWidth; window.Height = oldHeight;
         vm.AnimationsEnabled = false;
-        if (runner.IsRunning || shift.HasAnimatedProperties || orbit.HasAnimatedProperties) throw new InvalidOperationException("Home motion must respect reduced motion.");
+        if (runner.IsRunning || orbit.HasAnimatedProperties) throw new InvalidOperationException("Home motion must respect reduced motion.");
         vm.AnimationsEnabled = true; window.Hide();
-        if (runner.IsRunning || shift.HasAnimatedProperties || orbit.HasAnimatedProperties) throw new InvalidOperationException("Home motion must stop while hidden.");
+        if (runner.IsRunning || orbit.HasAnimatedProperties) throw new InvalidOperationException("Home motion must stop while hidden.");
         window.Show(); window.Activate(); await Task.Delay(100);
-        Set(vm, nameof(vm.State), ConnectionState.Error); Traffic(vm, null); Set(vm, nameof(vm.VpnIp), "—"); Set(vm, nameof(vm.Session), "—");
+        Set(vm, nameof(vm.State), ConnectionState.Disconnecting);
+        if (runner.IsRunning) throw new InvalidOperationException("The runner must stop at disconnect.");
+        Set(vm, nameof(vm.State), ConnectionState.Connected);
+        await Task.Delay(60);
+        Set(vm, nameof(vm.State), ConnectionState.Error);
+        if (runner.IsRunning) throw new InvalidOperationException("A failed tunnel must stop the runner.");
+        await Task.Delay(240);
+        if (Motion.GetSwitchOffset(indicator) != 0) throw new InvalidOperationException("Rapid changes left the VPN switch on.");
+        Traffic(vm, null); Set(vm, nameof(vm.VpnIp), "—"); Set(vm, nameof(vm.Session), "—");
         window.UpdateLayout(); Capture(window, "Home-Error");
         Set(vm, nameof(vm.State), ConnectionState.Disconnected);
-        if (vm.DownloadHistory.Count != 0 || vm.UploadHistory.Count != 0 || shift.HasAnimatedProperties || orbit.HasAnimatedProperties) throw new InvalidOperationException("Disconnected home must clear session traffic and stop motion.");
-        report.Add("Night Track: one-time theme migration preserves later accent choices; connecting/connected/error and English/minimum layouts; real-direction charts capped at 120 unique samples; reduced motion and hidden animation stop.");
+        if (vm.DownloadHistory.Count != 0 || vm.UploadHistory.Count != 0 || orbit.HasAnimatedProperties) throw new InvalidOperationException("Disconnected home must clear session traffic and stop motion.");
+        report.Add("VPN-only runner, independent NetBird control, rapid switch reversal and stable hover geometry passed.");
+        report.Add("Night Track: theme migration, connecting/connected/error and English/minimum layouts, real traffic charts, runner advances and stops for reduced motion and hidden windows.");
     }
     private static void Capture(Window window, string name)
     {

@@ -42,7 +42,7 @@ public partial class HomeView : UserControl
     }
     private void OnState(object? sender, System.ComponentModel.PropertyChangedEventArgs e) { if (e.PropertyName is nameof(MainViewModel.Connected) or nameof(MainViewModel.ConnectionBusy) or nameof(MainViewModel.UpdateOverlayOpen)) UpdateGlow(); }
     private void OwnerStateChanged(object? sender, EventArgs e) => UpdateGlow();
-    private void StopMotion() { HeroMascot.SetRunning(false); PowerHalo.BeginAnimation(OpacityProperty, null); ConnectRingRotation.BeginAnimation(RotateTransform.AngleProperty, null); Orbit.BeginAnimation(RotateTransform.AngleProperty, null); SpeedShift.BeginAnimation(TranslateTransform.XProperty, null); }
+    private void StopMotion() { PowerHalo.BeginAnimation(OpacityProperty, null); ConnectRingRotation.BeginAnimation(RotateTransform.AngleProperty, null); Orbit.BeginAnimation(RotateTransform.AngleProperty, null); }
     private static System.Windows.Media.Animation.DoubleAnimation Loop(double from, double to, double seconds, bool reverse = false)
     {
         var animation = new System.Windows.Media.Animation.DoubleAnimation(from, to, TimeSpan.FromSeconds(seconds))
@@ -56,10 +56,9 @@ public partial class HomeView : UserControl
         var animate = IsLoaded && IsVisible && heroInView && owner?.WindowState != WindowState.Minimized &&
             !Dialogs.ModalOpen && vm?.UpdateOverlayOpen != true && Motion.Enabled;
         HeroMap.AnimationEnabled = animate;
+        HeroMascot.SetRunning(animate && vm?.Connected == true);
         if (!animate) return;
-        HeroMascot.SetRunning(true);
         if (ThemeManager.Glow && vm?.Connected == true) PowerHalo.BeginAnimation(OpacityProperty, Loop(.12, .24, 2.8, true));
-        if (vm?.Connected == true) SpeedShift.BeginAnimation(TranslateTransform.XProperty, Loop(0, 12, 2.8, true));
         if (vm?.Connected == true) ConnectRingRotation.BeginAnimation(RotateTransform.AngleProperty, Loop(0, 360, 7));
         if (vm?.ConnectionBusy == true) Orbit.BeginAnimation(RotateTransform.AngleProperty, Loop(0, 360, 1.7));
     }

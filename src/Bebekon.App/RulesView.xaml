@@ -79,8 +79,8 @@
         <ColumnDefinition Width="110"/><ColumnDefinition Width="123"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="32"/><ColumnDefinition Width="32"/>
        </Grid.ColumnDefinitions>
        <Border x:Name="DragHandle" Tag="DragHandle" Width="24" Margin="0,-4,4,-4" CornerRadius="7" Cursor="SizeAll" ToolTip="{DynamicResource DragToReorder}" Visibility="{Binding DataContext.PriorityView, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolVisibility}}">
-        <Border.Style><Style TargetType="Border"><Setter Property="Background" Value="Transparent"/><Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{DynamicResource CardHover}"/></Trigger></Style.Triggers></Style></Border.Style>
-        <local:IconView Icon="Grip" Width="16" Height="22" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+        <Border.Background><SolidColorBrush Color="Transparent"/></Border.Background>
+        <Grid><local:IconView Icon="Grip" Width="16" Height="22" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" HorizontalAlignment="Center"/><Border CornerRadius="7" ><Border.Style><Style TargetType="Border" BasedOn="{StaticResource HoverLayer}"><Style.Triggers><DataTrigger Binding="{Binding IsMouseOver, ElementName=DragHandle}" Value="True"><Setter Property="local:Motion.Highlight" Value=".1"/></DataTrigger></Style.Triggers></Style></Border.Style></Border></Grid>
        </Border>
        <Border Grid.Column="1" MinWidth="26" Height="22" Margin="0,0,8,0" Padding="6,0" CornerRadius="11" Background="{DynamicResource CardHover}" VerticalAlignment="Center" ToolTip="{DynamicResource PriorityNumber}" Visibility="{Binding DataContext.PriorityView, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolVisibility}}">
         <TextBlock Text="{Binding Priority}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource Muted}" HorizontalAlignment="Center" VerticalAlignment="Center"/>

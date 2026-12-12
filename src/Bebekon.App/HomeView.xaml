@@ -43,14 +43,13 @@
       </LinearGradientBrush></Border.Background></Border>
      </Border>
      <TextBlock Grid.Column="1" Text="{Binding MapHint}" Foreground="{DynamicResource Muted}" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="10,0,72,0"><TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding MapOrigin}" Value="{x:Null}"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock>
-     <local:SnowRunner Grid.Column="1" x:Name="HeroMascot" Width="130" Height="130" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,28,-7,0"/>
-     <Viewbox Grid.Column="1" Width="150" Height="40" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,0,2" Opacity="0.32" IsHitTestVisible="False"><Path Stroke="#6BB6FF" StrokeThickness="1.5" Data="M5,45 L75,31 M95,28 L125,22 M36,62 L98,49 M123,43 L175,31"><Path.RenderTransform><TranslateTransform x:Name="SpeedShift"/></Path.RenderTransform></Path></Viewbox>
+     <local:SnowRunner Grid.Column="1" x:Name="HeroMascot" Width="202" Height="130" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,28,-7,0"/>
      <Grid Width="162" Height="162" HorizontalAlignment="Center" VerticalAlignment="Center">
       <Ellipse x:Name="PowerHalo" Width="162" Height="162" Fill="{DynamicResource Halo}" Opacity="0.18" IsHitTestVisible="False"/>
       <Ellipse Margin="4" Stroke="#234D82" StrokeThickness="1" IsHitTestVisible="False"/>
       <Path x:Name="ActiveRing" Data="M 18,37 A 76,76 0 0 1 100,7" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Visibility="{Binding Connected, Converter={StaticResource BoolVisibility}}" IsHitTestVisible="False" RenderTransformOrigin="0.5,0.5"><Path.Stroke><LinearGradientBrush StartPoint="0,1" EndPoint="1,0"><GradientStop Color="#0047BAFF" Offset="0"/><GradientStop Color="#9FDFFF" Offset="1"/></LinearGradientBrush></Path.Stroke><Path.RenderTransform><RotateTransform x:Name="ConnectRingRotation"/></Path.RenderTransform></Path>
       <Button x:Name="ConnectPower" Command="{Binding ToggleConnect}" Width="148" Height="148" AutomationProperties.Name="{Binding ConnectLabel}">
-       <Button.Style><Style TargetType="Button"><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="White"/><Setter Property="Background"><Setter.Value><RadialGradientBrush Center="0.35,0.2" GradientOrigin="0.35,0.2" RadiusX="0.9" RadiusY="0.9"><GradientStop Color="#325F99" Offset="0"/><GradientStop Color="#112C52" Offset="1"/></RadialGradientBrush></Setter.Value></Setter><Setter Property="BorderBrush" Value="#5993E2"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border x:Name="Circle" CornerRadius="74" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"><Grid><Border Margin="5" CornerRadius="69" BorderBrush="#20FFFFFF" BorderThickness="1" IsHitTestVisible="False"/><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Circle" Property="BorderBrush" Value="#C6EAFF"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Circle" Property="BorderThickness" Value="2"/></Trigger><Trigger Property="IsPressed" Value="True"><Setter TargetName="Circle" Property="Opacity" Value="0.75"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="Circle" Property="Opacity" Value="0.5"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter><Style.Triggers><DataTrigger Binding="{Binding Connected}" Value="True"><Setter Property="Background"><Setter.Value><RadialGradientBrush Center="0.35,0.2" GradientOrigin="0.35,0.2" RadiusX="0.95" RadiusY="0.95"><GradientStop Color="#3BBFFF" Offset="0"/><GradientStop Color="#188AF2" Offset="0.45"/><GradientStop Color="#1255CB" Offset="1"/></RadialGradientBrush></Setter.Value></Setter><Setter Property="BorderBrush" Value="#72C7F5"/></DataTrigger><DataTrigger Binding="{Binding State}" Value="Error"><Setter Property="BorderBrush" Value="#FF7185"/></DataTrigger></Style.Triggers></Style></Button.Style>
+       <Button.Style><Style TargetType="Button"><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="White"/><Setter Property="Background"><Setter.Value><RadialGradientBrush Center="0.35,0.2" GradientOrigin="0.35,0.2" RadiusX="0.9" RadiusY="0.9"><GradientStop Color="#325F99" Offset="0"/><GradientStop Color="#112C52" Offset="1"/></RadialGradientBrush></Setter.Value></Setter><Setter Property="BorderBrush" Value="#5993E2"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border x:Name="Circle" CornerRadius="74" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"><Grid><Border Margin="5" CornerRadius="69" BorderBrush="#20FFFFFF" BorderThickness="1" IsHitTestVisible="False"/><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/><Border x:Name="HoverWash" CornerRadius="74" Style="{StaticResource HoverLayer}"/></Grid></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="HoverWash" Property="local:Motion.Highlight" Value=".12"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Circle" Property="BorderBrush" Value="White"/></Trigger><Trigger Property="IsPressed" Value="True"><Setter TargetName="HoverWash" Property="local:Motion.Highlight" Value=".22"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="Circle" Property="Opacity" Value="0.5"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter><Style.Triggers><DataTrigger Binding="{Binding Connected}" Value="True"><Setter Property="Background"><Setter.Value><RadialGradientBrush Center="0.35,0.2" GradientOrigin="0.35,0.2" RadiusX="0.95" RadiusY="0.95"><GradientStop Color="#3BBFFF" Offset="0"/><GradientStop Color="#188AF2" Offset="0.45"/><GradientStop Color="#1255CB" Offset="1"/></RadialGradientBrush></Setter.Value></Setter><Setter Property="BorderBrush" Value="#72C7F5"/></DataTrigger><DataTrigger Binding="{Binding State}" Value="Error"><Setter Property="BorderBrush" Value="#FF7185"/></DataTrigger></Style.Triggers></Style></Button.Style>
        <StackPanel HorizontalAlignment="Center"><Grid Width="43" Height="43" HorizontalAlignment="Center"><local:IconView Icon="Power" Width="43" Height="43" Foreground="White" Visibility="{Binding ConnectionBusy, Converter={StaticResource InverseBoolVisibility}}"/><local:IconView Icon="Refresh" Width="43" Height="43" Foreground="White" RenderTransformOrigin="0.5,0.5" Visibility="{Binding ConnectionBusy, Converter={StaticResource BoolVisibility}}"><local:IconView.RenderTransform><RotateTransform x:Name="Orbit"/></local:IconView.RenderTransform></local:IconView></Grid><TextBlock Text="{Binding ConnectLabel}" Foreground="White" FontSize="14" FontWeight="SemiBold" TextAlignment="Center" Margin="0,9,0,0" MaxWidth="130" TextWrapping="Wrap"/></StackPanel>
       </Button>
      </Grid>
@@ -75,66 +74,48 @@
     </UniformGrid></StackPanel>
    </Grid>
   </Border>
-  <Border x:Name="HomeConnections" Style="{StaticResource CardStyle}" Padding="3" Margin="0,12,0,0">
-   <UniformGrid Rows="1">
-    <Button x:Name="HomeVpnControl" Style="{StaticResource DockButton}" Padding="12,10" Command="{Binding ToggleConnect}"
+  <UniformGrid x:Name="HomeConnections" Rows="1" Margin="-4,12,-4,0">
+    <Button x:Name="HomeVpnControl" Style="{StaticResource ConnectionButton}" Command="{Binding ToggleConnect}"
             ToolTip="{Binding ConnectLabel}" AutomationProperties.Name="{Binding ConnectLabel}" AutomationProperties.HelpText="{Binding StatusLabel}" >
      <Grid>
-      <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/><ColumnDefinition Width="43"/></Grid.ColumnDefinitions>
-      <local:IconView Icon="Shield" Foreground="#76B5FF" Width="20" Height="20" VerticalAlignment="Center"/>
-      <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="4,0,5,0">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/><ColumnDefinition Width="46"/></Grid.ColumnDefinitions>
+      <Border Width="28" Height="28" CornerRadius="9" Background="#18365C"><local:IconView Icon="Shield" Foreground="#76B5FF" Width="18" Height="18" VerticalAlignment="Center"/></Border>
+      <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="6,0,4,0">
        <TextBlock Text="Bebekon VPN" FontSize="14" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
        <TextBlock Text="{Binding StatusLabel}" Style="{StaticResource Subtitle}" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
       </StackPanel>
-      <Border Grid.Column="2" Width="40" Height="23" CornerRadius="12" VerticalAlignment="Center">
-       <Border.Style><Style TargetType="Border">
-        <Setter Property="Background" Value="{DynamicResource Border}"/>
-        <Style.Triggers><DataTrigger Binding="{Binding Connected}" Value="True"><Setter Property="Background" Value="#2C77EC"/></DataTrigger></Style.Triggers>
-       </Style></Border.Style>
-       <Ellipse Width="17" Height="17" Margin="3"><Ellipse.Style><Style TargetType="Ellipse">
-        <Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="Fill" Value="{DynamicResource Muted}"/>
-        <Style.Triggers><DataTrigger Binding="{Binding Connected}" Value="True"><Setter Property="HorizontalAlignment" Value="Right"/><Setter Property="Fill" Value="White"/></DataTrigger></Style.Triggers>
-       </Style></Ellipse.Style></Ellipse>
-      </Border>
+      <Control x:Name="HomeVpnControlSwitch" Grid.Column="2" Style="{StaticResource ConnectionIndicator}"
+               local:Motion.SwitchOn="{Binding Connected}" VerticalAlignment="Center"/>
      </Grid>
     </Button>
-    <Button x:Name="HomeBirdControl" Style="{StaticResource DockButton}" Padding="12,10" Command="{Binding ChangeNetBird}"
+    <Button x:Name="HomeBirdControl" Style="{StaticResource ConnectionButton}" Command="{Binding ChangeNetBird}"
             ToolTip="{Binding NetBirdAction}" AutomationProperties.Name="{Binding NetBirdAction}" AutomationProperties.HelpText="{Binding NetBirdSummary}" Visibility="{Binding NetBirdEnabled, Converter={StaticResource BoolVisibility}}">
      <Grid>
-      <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/><ColumnDefinition Width="43"/></Grid.ColumnDefinitions>
-      <local:IconView Icon="Network" Foreground="#B29AFF" Width="20" Height="20" VerticalAlignment="Center"/>
-      <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="4,0,5,0">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/><ColumnDefinition Width="46"/></Grid.ColumnDefinitions>
+      <Border Width="28" Height="28" CornerRadius="9" Background="#2B284D"><local:IconView Icon="Network" Foreground="#B29AFF" Width="18" Height="18" VerticalAlignment="Center"/></Border>
+      <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="6,0,4,0">
        <TextBlock Text="NetBird" FontSize="14" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
        <TextBlock Text="{Binding NetBirdSummary}" Style="{StaticResource Subtitle}" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
       </StackPanel>
-      <Border Grid.Column="2" Width="40" Height="23" CornerRadius="12" VerticalAlignment="Center">
-       <Border.Style><Style TargetType="Border">
-        <Setter Property="Background" Value="{DynamicResource Border}"/>
-        <Style.Triggers><DataTrigger Binding="{Binding NetBirdConnected}" Value="True"><Setter Property="Background" Value="#2C77EC"/></DataTrigger></Style.Triggers>
-       </Style></Border.Style>
-       <Ellipse Width="17" Height="17" Margin="3"><Ellipse.Style><Style TargetType="Ellipse">
-        <Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="Fill" Value="{DynamicResource Muted}"/>
-        <Style.Triggers><DataTrigger Binding="{Binding NetBirdConnected}" Value="True"><Setter Property="HorizontalAlignment" Value="Right"/><Setter Property="Fill" Value="White"/></DataTrigger></Style.Triggers>
-       </Style></Ellipse.Style></Ellipse>
-      </Border>
+      <Control x:Name="HomeBirdControlSwitch" Grid.Column="2" Style="{StaticResource ConnectionIndicator}"
+               local:Motion.SwitchOn="{Binding NetBirdConnected}" VerticalAlignment="Center"/>
      </Grid>
     </Button>
-    <Button x:Name="HomeDirectControl" Style="{StaticResource DockButton}" Padding="12,10" Command="{Binding CheckRoute}"
+    <Button x:Name="HomeDirectControl" Style="{StaticResource ConnectionButton}" Command="{Binding CheckRoute}"
             ToolTip="{DynamicResource CheckRouteNow}" AutomationProperties.Name="{DynamicResource CheckRouteNow}" AutomationProperties.HelpText="{Binding Uplink}" >
      <Grid>
       <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/><ColumnDefinition Width="32"/></Grid.ColumnDefinitions>
-      <local:IconView Icon="Servers" Foreground="#91BEED" Width="20" Height="20" VerticalAlignment="Center"/>
-      <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="4,0,5,0">
+      <Border Width="28" Height="28" CornerRadius="9" Background="#1A3045"><local:IconView Icon="Servers" Foreground="#91BEED" Width="18" Height="18" VerticalAlignment="Center"/></Border>
+      <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="6,0,4,0">
        <TextBlock Text="Direct" FontSize="14" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
        <TextBlock Text="{Binding Uplink}" Style="{StaticResource Subtitle}" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
       </StackPanel>
-      <Border Grid.Column="2" Background="#18335A" Width="30" Height="30" VerticalAlignment="Center" CornerRadius="10">
+      <Border Grid.Column="2" Background="Transparent" BorderThickness="1" BorderBrush="{DynamicResource Border}" Width="30" Height="30" VerticalAlignment="Center" CornerRadius="10">
        <local:IconView Icon="Search" Foreground="#A1C9FF" Width="16" Height="16"/>
       </Border>
      </Grid>
     </Button>
-   </UniformGrid>
-  </Border>
+  </UniformGrid>
   <Border x:Name="TrafficStrip" Background="{DynamicResource PanelGradient}" BorderBrush="{DynamicResource Border}" BorderThickness="1" CornerRadius="14" Padding="16,15" Margin="0,14,0,0" ToolTip="{DynamicResource TrafficHelp}">
    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="1.25*"/><ColumnDefinition Width="1.25*"/><ColumnDefinition Width="0.85*"/><ColumnDefinition Width="1.1*"/></Grid.ColumnDefinitions>
     <Grid Margin="0,0,13,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="0.55*"/></Grid.ColumnDefinitions><StackPanel><StackPanel Orientation="Horizontal"><local:IconView Icon="Download" Width="14" Height="14" Foreground="{DynamicResource Accent}" Margin="0,0,6,0"/><TextBlock Text="{DynamicResource DownloadSpeed}" Style="{StaticResource Subtitle}" FontSize="11"/></StackPanel><TextBlock x:Name="DownloadSpeed" Text="{Binding DownloadRate}" FontSize="26" FontWeight="SemiBold" Margin="0,5,0,0"/><TextBlock Text="{DynamicResource Mbps}" Style="{StaticResource Subtitle}" FontSize="10"/><TextBlock Text="{Binding DownloadTotal}" Style="{StaticResource Subtitle}" FontSize="10" Margin="0,3,0,0"/></StackPanel><local:TrafficChart x:Name="DownloadChart" Grid.Column="1" Samples="{Binding DownloadHistory}" Stroke="#68ADFF" Height="38" VerticalAlignment="Bottom" Margin="5,0,0,9" IsHitTestVisible="False"/></Grid>
