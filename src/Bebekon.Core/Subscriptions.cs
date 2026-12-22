@@ -102,7 +102,44 @@ public static class VlessParser
 }
 public static class SubscriptionLoader
 {
-    public static readonly HttpClient Http = new(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli, UseProxy = false, AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) }) { Timeout = TimeSpan.FromSeconds(20) };
+    public static readonly HttpClient Http = new(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli, UseProxy = false, UseCookies = false, AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) }) { Timeout = TimeSpan.FromSeconds(20) };
+    private const int MaxRedirects = 5;
+
+    internal static Uri RedirectTarget(Uri current, string? location)
+    {
+        if (string.IsNullOrWhiteSpace(location) || location.Any(char.IsControl) || location.Contains('\\') ||
+            !Uri.TryCreate(current, location, out var next))
+            throw new UserError("Провайдер вернул некорректное перенаправление подписки. Запросите прямую ссылку.");
+        // Never forward the subscription path, credentials or device headers to another origin.
+        if (next.Scheme != current.Scheme || next.Port != current.Port || next.UserInfo.Length != 0 ||
+            !next.IdnHost.Equals(current.IdnHost, StringComparison.OrdinalIgnoreCase))
+            throw new UserError("Перенаправление подписки на другой адрес заблокировано. Запросите прямую HTTPS-ссылку у провайдера.");
+        return next;
+    }
+
+    private static async Task<HttpResponseMessage> OpenAsync(Uri uri, string? authorization, CancellationToken ct)
+    {
+        var visited = new HashSet<Uri> { uri };
+        var device = SubscriptionDeviceIdentity.Get();
+        while (true)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            if (authorization is not null) request.Headers.Authorization = new("Basic", authorization);
+            request.Headers.UserAgent.ParseAdd("clash.meta BebekonVPN/" + (typeof(SubscriptionLoader).Assembly.GetName().Version?.ToString(3) ?? "1.0"));
+            request.Headers.Add("x-hwid", device);
+            request.Headers.Add("x-device-os", OperatingSystem.IsLinux() ? "Linux" : "Windows");
+            request.Headers.Add("x-ver-os", Environment.OSVersion.Version.ToString());
+            request.Headers.Accept.ParseAdd("text/yaml, application/yaml, application/json, text/plain, */*");
+            var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308)) return response;
+            using (response)
+            {
+                if (visited.Count > MaxRedirects) throw new UserError("Слишком много перенаправлений подписки. Запросите прямую ссылку.");
+                uri = RedirectTarget(uri, response.Headers.Location?.OriginalString);
+                if (!visited.Add(uri)) throw new UserError("Провайдер перенаправляет подписку по кругу. Запросите прямую ссылку.");
+            }
+        }
+    }
     public static async Task<List<Server>> LoadAsync(string source, CancellationToken ct = default)
         => await LoadAsync(source, ct, 0, null);
     /// <summary>Also returns the provider's traffic/expiry/links headers (empty for pasted configs).</summary>
@@ -119,7 +156,7 @@ public static class SubscriptionLoader
             return await LoadAsync(subscriptionUrl, ct, depth + 1, capture);
         if (!source.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !source.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             return await Task.Run(() => VlessParser.ParseSubscription(source), ct).ConfigureAwait(false);
-        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri)) throw new UserError("Укажите URL подписки HTTP/HTTPS.");
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) throw new UserError("Укажите URL подписки HTTP/HTTPS.");
         if (uri.Scheme != "https" && !uri.IsLoopback) throw new UserError("Для подписки требуется HTTPS: HTTP раскрывает секретную ссылку и позволяет подменить VPN-серверы.");
         string? authorization = null;
         if (uri.UserInfo.Length > 0)
@@ -137,19 +174,7 @@ public static class SubscriptionLoader
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
         try
         {
-            // Providers often choose their subscription format using the client User-Agent.
-            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-            if (authorization is not null) request.Headers.Authorization = new("Basic", authorization);
-            request.Headers.UserAgent.ParseAdd("clash.meta BebekonVPN/" + (typeof(SubscriptionLoader).Assembly.GetName().Version?.ToString(3) ?? "1.0"));
-            if (uri.Scheme == "https" || uri.IsLoopback)
-            {
-                request.Headers.Add("x-hwid", SubscriptionDeviceIdentity.Get());
-                request.Headers.Add("x-device-os", OperatingSystem.IsLinux() ? "Linux" : "Windows");
-                request.Headers.Add("x-ver-os", Environment.OSVersion.Version.ToString());
-            }
-            request.Headers.Accept.ParseAdd("text/yaml, application/yaml, application/json, text/plain, */*");
-            // Never redirect secret subscription paths to another server.
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            using var response = await OpenAsync(uri, authorization, deadline.Token).ConfigureAwait(false);
             bool HeaderFlag(string key) => response.Headers.TryGetValues(key, out var values) && values.Any(value => value.Equals("true", StringComparison.OrdinalIgnoreCase) || value == "1");
             if (HeaderFlag("x-hwid-max-devices-reached") || HeaderFlag("x-hwid-limit"))
                 throw new UserError("Достигнут лимит устройств подписки. Удалите старое устройство в кабинете провайдера или обратитесь в поддержку.");

@@ -59,7 +59,8 @@ public sealed partial class MainViewModel : Observable, IDisposable
     public string PageName { get => pageName; private set => Set(ref pageName, value); }
     private bool collapsed;
     public bool SidebarCollapsed { get => collapsed; set { if (Set(ref collapsed, value)) { Notify(nameof(SidebarWidth)); Notify(nameof(NavTextVisibility)); } } }
-    public GridLength SidebarWidth => new(SidebarCollapsed ? 76 : 200);
+    internal const double CompactSidebarWidth = 76, FullSidebarWidth = 200;
+    public GridLength SidebarWidth => new(SidebarCollapsed ? CompactSidebarWidth : FullSidebarWidth);
     public Visibility NavTextVisibility => SidebarCollapsed ? Visibility.Collapsed : Visibility.Visible;
     /// <summary>The active profile with user domain sets expanded into site rules: what the helper, route checks and exports see.</summary>
     internal Profile ExpandedProfile => DomainSets.Expand(ActiveProfile, Data.DomainSets);

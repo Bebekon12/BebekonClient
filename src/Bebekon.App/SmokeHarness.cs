@@ -226,18 +226,51 @@ internal static class SmokeHarness
             if (toggle.Template.FindName("Thumb", toggle) is not FrameworkElement thumb || thumb.RenderTransform is not TranslateTransform slide || slide.X != (toggle.IsChecked == true ? 20 : 0)) throw new InvalidOperationException("Switch thumb must reflect its actual checked state.");
         }
         report.Add("Live accent palettes, OLED and reduced-motion switch behavior passed.");
-        vm.SidebarCollapsed = true; await Task.Delay(300);
-        if (Math.Abs(((Border)window.FindName("SidebarHost")).ActualWidth - 76) > .1) throw new InvalidOperationException("Sidebar must settle at its collapsed width.");
-        window.UpdateLayout();
         var sidebar = (Border)window.FindName("SidebarHost");
+        var toggleMenu = (Button)window.FindName("SidebarToggle");
+        var arrow = (RotateTransform)window.FindName("SidebarRotation");
+        var logo = (Image)window.FindName("BrandLogo");
+        var navigation = ((StackPanel)window.FindName("NavigationItems")).Children.OfType<Button>().ToArray();
+        Point Center(FrameworkElement element) => element.TranslatePoint(new(element.ActualWidth / 2, element.ActualHeight / 2), window);
+        window.UpdateLayout();
+        var logoPosition = Center(logo);
+        var icons = navigation.Select(b => Descendants(b).OfType<IconView>().Single()).ToArray();
+        var positions = icons.Select(Center).ToArray();
+        void CheckSidebar(bool collapsed)
+        {
+            window.UpdateLayout();
+            var hint = Application.Current.Resources[collapsed ? "ExpandSidebar" : "CollapseSidebar"];
+            if (vm.SidebarCollapsed != collapsed || Math.Abs(sidebar.ActualWidth - (collapsed ? 76 : 200)) > .6 ||
+                Math.Abs(arrow.Angle - (collapsed ? 0 : 180)) > 1 || !Equals(toggleMenu.ToolTip, hint) ||
+                !Equals(System.Windows.Automation.AutomationProperties.GetName(toggleMenu), hint))
+                throw new InvalidOperationException($"Sidebar action mismatch. Collapsed={collapsed}, width={sidebar.ActualWidth}, angle={arrow.Angle}");
+            if ((Center(logo) - logoPosition).Length > 1 || Math.Abs(Center(toggleMenu).Y - Center(logo).Y) > 1 ||
+                Math.Abs(Center(toggleMenu).X - sidebar.TranslatePoint(new(sidebar.ActualWidth, 0), window).X) > 1 ||
+                icons.Where((icon, i) => (Center(icon) - positions[i]).Length > 1).Any())
+                throw new InvalidOperationException("The sidebar toggle or navigation icons moved off their anchors.");
+        }
+        CheckSidebar(false);
+        Capture(window, "Sidebar-Expanded");
+        toggleMenu.Command.Execute(null);
+        await Task.Delay(320);
+        CheckSidebar(true);
         foreach (var name in new[] { "BrandLogo", "LogoHalo", "FooterBadge" })
         {
             var element = (FrameworkElement)window.FindName(name); var origin = element.TranslatePoint(new(), sidebar);
             if (origin.X < 0 || origin.X + element.ActualWidth > sidebar.ActualWidth || origin.Y < 0 || origin.Y + element.ActualHeight > sidebar.ActualHeight) throw new InvalidOperationException("Collapsed sidebar clips " + name);
         }
         Capture(window, "Sidebar-Collapsed");
-        vm.SidebarCollapsed = false; await Task.Delay(300);
-        if (Math.Abs(((Border)window.FindName("SidebarHost")).ActualWidth - 200) > .1) throw new InvalidOperationException("Sidebar must restore its expanded width.");
+        I18n.Set("English"); CheckSidebar(true);
+        toggleMenu.Command.Execute(null); await Task.Delay(80);
+        toggleMenu.Command.Execute(null); await Task.Delay(55);
+        toggleMenu.Command.Execute(null); await Task.Delay(320);
+        CheckSidebar(false);
+        I18n.Set("Русский");
+        vm.AnimationsEnabled = false;
+        toggleMenu.Command.Execute(null); CheckSidebar(true);
+        toggleMenu.Command.Execute(null); CheckSidebar(false);
+        vm.AnimationsEnabled = true;
+        report.Add("Sidebar direction, RU/EN action, rapid reversal, reduced motion and logo/menu alignment passed.");
         if (vm.ImportQuickSubscription.CanExecute(null)) throw new InvalidOperationException("Empty quick subscription must be disabled.");
         var originalSubscriptions = vm.Data.Subscriptions.Count; var originalServers = vm.Data.Servers.Count;
         vm.QuickSource = $"vless://{Guid.NewGuid()}@127.0.0.1:9?security=none&type=tcp#Quick-import-fixture";

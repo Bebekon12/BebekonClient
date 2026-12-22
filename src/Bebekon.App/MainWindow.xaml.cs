@@ -15,6 +15,8 @@ public partial class MainWindow : Window
     {
         InitializeComponent(); this.vm = vm; DataContext = vm;
         SidebarHost.Width = vm.SidebarWidth.Value;
+        SidebarHost.SizeChanged += (_, e) => UpdateSidebarVisuals(e.NewSize.Width);
+        UpdateSidebarVisuals(SidebarHost.Width);
         icon = new System.Drawing.Icon(Path.Combine(AppContext.BaseDirectory, "resources", "bebekon.ico"));
         tray = new() { Icon = icon, Text = "Bebekon VPN", Visible = true };
         tray.DoubleClick += (_, _) => Dispatcher.Invoke(ShowWindow);
@@ -37,9 +39,22 @@ public partial class MainWindow : Window
         if (e.PropertyName == nameof(MainViewModel.SidebarWidth))
         {
             var from = SidebarHost.ActualWidth; var target = vm.SidebarWidth.Value;
-            SidebarHost.BeginAnimation(WidthProperty, null); SidebarHost.Width = target;
-            if (Motion.Enabled) SidebarHost.BeginAnimation(WidthProperty, new DoubleAnimation(from, target, TimeSpan.FromMilliseconds(230)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }, FillBehavior = FillBehavior.Stop });
+            var animation = Motion.Enabled && IsVisible && from > 0 && Math.Abs(from - target) > .5
+                ? new DoubleAnimation(from, target, TimeSpan.FromMilliseconds(210))
+                    { EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }, FillBehavior = FillBehavior.Stop }
+                : null;
+            SidebarHost.BeginAnimation(WidthProperty, animation);
+            SidebarHost.Width = target;
         }
+    }
+    private void UpdateSidebarVisuals(double width)
+    {
+        // Derive both effects from the rendered width, including when a click reverses the transition.
+        var progress = Math.Clamp((width - MainViewModel.CompactSidebarWidth) /
+            (MainViewModel.FullSidebarWidth - MainViewModel.CompactSidebarWidth), 0, 1);
+        SidebarRotation.Angle = 180 * progress;
+        SidebarTitle.Opacity = Math.Clamp((progress - .78) / .22, 0, 1);
+        SidebarTitle.Visibility = progress <= .78 ? Visibility.Collapsed : Visibility.Visible;
     }
     private void VisibilityChanged()
     {
