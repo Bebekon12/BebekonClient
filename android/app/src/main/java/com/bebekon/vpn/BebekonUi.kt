@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -58,7 +59,7 @@ private val Light = lightColorScheme(primary = Color(0xFF086AFF), onPrimary = Co
     MaterialTheme(colorScheme = if (isDark) Dark else Light) {
         Scaffold(containerColor = MaterialTheme.colorScheme.background, snackbarHost = { SnackbarHost(snackbar) }, topBar = {
             Row(Modifier.statusBarsPadding().fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (settings) IconButton({ settings = false; tab = 0 }) { Icon(Icons.Outlined.ArrowBack, "Назад") } else Image(painterResource(R.drawable.snowman), "Снеговик Bebekon в шляпе", Modifier.size(58.dp))
+                if (settings) IconButton({ settings = false; tab = 0 }) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Назад") } else Image(painterResource(R.drawable.snowman), "Снеговик Bebekon в шляпе", Modifier.size(58.dp))
                 Column(Modifier.weight(1f).padding(start = 10.dp)) { Text(if (settings) "Настройки" else "Bebekon VPN", fontSize = 23.sp, fontWeight = FontWeight.Bold); if (settings) Text("Сделайте приложение своим", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 if (!settings) IconButton({ settings = true }, Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.secondary.copy(alpha = .10f))) { Icon(Icons.Outlined.Settings, "Настройки", tint = MaterialTheme.colorScheme.onSurface) }
             }
@@ -119,12 +120,25 @@ private fun cleanName(s: String) = s.replace(Regex("[\\x{1F1E6}-\\x{1F1FF}]"), "
     var search by rememberSaveable { mutableStateOf("") }; var favorites by rememberSaveable { mutableStateOf(false) }; var methods by remember { mutableStateOf(false) }; var sortPing by rememberSaveable { mutableStateOf(true) }
     val ping by model.repo.pings.collectAsState()
     val countries by model.countries.collectAsState()
-    val nodes = saved.visibleNodes.filter { (!favorites || it.id in saved.favorites) && (it.name.contains(search, true) || Locale("", it.displayCountry(countries)).getDisplayCountry(Locale("ru")).contains(search, true) || Locale("", it.displayCountry(countries)).getDisplayCountry(Locale.ENGLISH).contains(search, true)) }.let { if (sortPing) nodesByPing(it, ping) else it }
+    val visible = remember(saved.subscriptions) { saved.visibleNodes }
+    val matches = remember(visible, saved.favorites, favorites, search, countries) {
+        val query = search.trim()
+        visible.filter { node ->
+            (!favorites || node.id in saved.favorites) && (query.isEmpty() || node.name.contains(query, true) ||
+                node.protocol.contains(query, true) || Locale.forLanguageTag("und-" + node.displayCountry(countries)).let { country ->
+                    country.getDisplayCountry(Locale.forLanguageTag("ru")).contains(query, true) ||
+                        country.getDisplayCountry(Locale.ENGLISH).contains(query, true)
+                })
+        }
+    }
+    val nodes = remember(matches, sortPing, ping) { if (sortPing) nodesByPing(matches, ping) else matches }
+    val scanning = ping.values.any { it.running }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { PageTitle("Выбор сервера", "${saved.visibleNodes.size} серверов · ${saved.subscriptions.size} подписок") }
+        item { PageTitle("Выбор сервера", "Серверы ${nodes.size} из ${visible.size} · Подписки ${saved.subscriptions.size}") }
         item { OutlinedButton(addTrustTunnel, Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(14.dp)) { Icon(Icons.Outlined.Add, null); Text("TrustTunnel · ввести вручную", Modifier.padding(start = 8.dp)) } }
-        item { OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), placeholder = { Text("Страна или название") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, singleLine = true, shape = RoundedCornerShape(16.dp)) }
-        item { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) { FilterChip(favorites, { favorites = !favorites }, { Text("Избранное", fontSize = 11.sp) }); FilterChip(sortPing, { sortPing = !sortPing }, { Text("По пингу", fontSize = 11.sp) }); AutoChip(saved, model); Spacer(Modifier.weight(1f)); IconButton({ sortPing = true; model.pingAll() }) { Icon(Icons.Outlined.Speed, "Проверить пинг всех серверов") } } }
+        item { OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), placeholder = { Text("Страна, название или протокол") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, trailingIcon = { if (search.isNotEmpty()) IconButton({ search = "" }) { Icon(Icons.Outlined.Close, "Очистить поиск") } }, singleLine = true, shape = RoundedCornerShape(16.dp)) }
+        item { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) { FilterChip(favorites, { favorites = !favorites }, { Text("Избранное", fontSize = 11.sp) }); FilterChip(sortPing, { sortPing = !sortPing }, { Text("По пингу", fontSize = 11.sp) }); AutoChip(saved, model); Spacer(Modifier.weight(1f)); if (scanning) IconButton({ model.cancelPings() }) { Icon(Icons.Outlined.Stop, "Остановить проверку") }
+            else IconButton({ sortPing = true; model.pingAll() }, enabled = visible.isNotEmpty()) { Icon(Icons.Outlined.Speed, "Проверить пинг всех серверов") } } }
         if (saved.preferences.autoServer) item { Text(if (remember(saved) { CoreConfig.autoNodes(saved).size >= 2 }) "Авто: VPN сам использует самый быстрый работающий сервер из видимых подписок и переключается, если сервер перестал отвечать. Выбранный сервер проверяется первым." else "Авто выключен для этого выбора: нужно минимум два сервера, TrustTunnel в автовыборе не участвует.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         item { Box { TextButton({ methods = true }) { Icon(Icons.Outlined.NetworkCheck, null, Modifier.size(18.dp)); Text(saved.preferences.ping.label, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp)); Icon(Icons.Outlined.ExpandMore, null) }; DropdownMenu(methods, { methods = false }) { PingMethod.entries.forEach { m -> DropdownMenuItem(text = { Text(m.label) }, onClick = { model.preferences(saved.preferences.copy(ping = m)); methods = false }) } } } }
         item { Text(if (saved.preferences.ping == PingMethod.TCP) "TCP — подключение к порту сервера напрямую. Это не проверка VPN." else "HTTPS — полный запрос через VPN, включая DNS и TLS. Запуск ядра и время очереди не учитываются; таймаут 5 с.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -137,7 +151,16 @@ private fun cleanName(s: String) = s.replace(Regex("[\\x{1F1E6}-\\x{1F1FF}]"), "
         if (saved.preferences.ping != PingMethod.TCP && nodes.any { ping[it.id]?.failed == true }) item {
             Text("Если HTTPS-проверка не проходит, выберите другой сайт выше и повторите замер.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (nodes.isEmpty()) item { EmptyState(Icons.Outlined.Public, "Серверов пока нет", "Добавьте подписку или измените фильтр") }
+        if (nodes.isEmpty()) item {
+            when {
+                visible.isNotEmpty() -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    EmptyState(Icons.Outlined.Search, "Ничего не найдено", "Попробуйте другой запрос или сбросьте фильтры")
+                    TextButton({ search = ""; favorites = false }) { Text("Сбросить фильтры") }
+                }
+                saved.nodes.isNotEmpty() -> EmptyState(Icons.Outlined.VisibilityOff, "Все серверы скрыты", "Включите их показ в разделе «Подписки»")
+                else -> EmptyState(Icons.Outlined.Public, "Серверов пока нет", "Добавьте подписку")
+            }
+        }
         items(nodes, key = { it.id }) { node -> Column { ServerRow(node, node.id == saved.selected, node.id in saved.favorites, ping[node.id] ?: PingResult(), { model.select(node) }, { model.favorite(node) }, { model.ping(node) }, node.displayCountry(countries)); if (node.config.optString("type") == "trusttunnel") TextButton({ editTrustTunnel(node) }) { Icon(Icons.Outlined.Edit, null, Modifier.size(16.dp)); Text("Изменить TrustTunnel", Modifier.padding(start = 6.dp), fontSize = 12.sp) } } }
         item { Text(if (saved.preferences.ping == PingMethod.TCP) "TCP: соединение с адресом сервера. До 100 мс — зелёный, до 250 — оранжевый. Доступ через VPN этот тест не проверяет." else "HTTPS: DNS, VPN-соединение, TLS и ответ сайта. До 300 мс — зелёный, до 600 — оранжевый. Обычно выше TCP; это разные замеры.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         item { Text("Тестовый сайт: ${saved.preferences.pingTarget.label}. Таймаут каждой проверки — 5 секунд. На мобильной сети результат зависит также от сигнала, маршрута оператора и выбранного сайта.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }

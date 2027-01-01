@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ListAlt
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -80,7 +81,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         if (visible("Данные", "Обновления установить версия")) item { ActionCard(Icons.Outlined.SystemUpdate, "Обновления", "Проверить и установить прямо из приложения") { context.updater.check() } }
         if (visible("Проверки", "Диагностика маршрутизации DNS Яндекс")) item { ToggleCard(Icons.Outlined.BugReport, "Диагностика маршрутизации", "Временно записывает домены, маршруты и ошибки в памяти телефона. Журнал может содержать посещённые сайты; данные доступа скрываются. Выключите после проверки.", p.routingDiagnostics) { model.repo.routingLogs.value = emptyList(); model.preferences(p.copy(routingDiagnostics = it)) } }
         if (visible("Проверки", "Журнал маршрутов DNS ошибки")) item { ActionCard(Icons.Outlined.Route, "Журнал маршрутов", if (p.routingDiagnostics) "Откройте проблемный сайт, затем скопируйте журнал · ${routeEvents.size}/200" else "Включите диагностику маршрутизации для записи") { routes = true } }
-        if (visible("Данные", "Журнал подключения диагностика")) item { ActionCard(Icons.Outlined.ListAlt, "Журнал подключения", "События без адресов подписок и ключей") { logs = true } }
+        if (visible("Данные", "Журнал подключения диагностика")) item { ActionCard(Icons.AutoMirrored.Outlined.ListAlt, "Журнал подключения", "События без адресов подписок и ключей") { logs = true } }
         if (visible("Данные", "Версия о приложении протоколы")) item { Text("Bebekon VPN ${BuildConfig.VERSION_NAME}\nAndroid 10+ · sing-box 1.14.2\nVLESS · VMess · SS · Trojan · Hysteria / Hysteria2\nНастройки сохраняются автоматически. Изменения сети применяются переподключением; активные запросы в этот момент могут прерваться.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, lineHeight = 19.sp) }
     }
     if (logs) AlertDialog(onDismissRequest = { logs = false }, title = { Text("Журнал") }, text = { LazyColumn { if (events.isEmpty()) item { Text("Событий пока нет") }; items(events) { Text(it, fontSize = 12.sp, modifier = Modifier.padding(vertical = 5.dp)) } } }, confirmButton = { TextButton({ logs = false }) { Text("Закрыть") } })

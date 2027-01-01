@@ -93,7 +93,7 @@ class AndroidPlatform(private val context: Context, private val vpn: BebekonVpnS
         // HTTPS connection, is dead then. Reset explicitly instead of waiting for a manual reconnect.
         val iface = if (index < 0) "" else "$name/$index"
         // IPv4 only: rotating IPv6 privacy addresses keep the old ones valid for hours.
-        val identity = if (index < 0) "" else "${network?.networkHandle}/${link?.linkAddresses?.map { it.address }?.filterIsInstance<java.net.Inet4Address>()?.map { it.hostAddress }?.sorted()}"
+        val identity = if (index < 0) "" else "${network?.networkHandle}/${link?.linkAddresses?.map { it.address }?.filterIsInstance<java.net.Inet4Address>()?.mapNotNull { it.hostAddress }?.sorted()}"
         val sameInterfaceChanged = iface.isNotEmpty() && iface == reportedInterface && identity != reportedIdentity
         reportedInterface = iface; reportedIdentity = identity
         if (sameInterfaceChanged) onSameInterfaceChange?.invoke()

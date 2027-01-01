@@ -25,7 +25,7 @@ fun parseIpapiIs(text: String): OriginPoint {
     val lat = location.getDouble(if (location.has("latitude")) "latitude" else "lat")
     require(lon.isFinite() && lat.isFinite() && lon in -180.0..180.0 && lat in -90.0..90.0)
     val code = location.optString("country_code").takeIf { it.matches(Regex("[A-Z]{2}")) }
-        ?: Locale.getISOCountries().firstOrNull { Locale("", it).getDisplayCountry(Locale.ENGLISH).equals(location.optString("country"), true) }.orEmpty()
+        ?: Locale.getISOCountries().firstOrNull { Locale.forLanguageTag("und-$it").getDisplayCountry(Locale.ENGLISH).equals(location.optString("country"), true) }.orEmpty()
     return OriginPoint(lon.toFloat(), lat.toFloat(), code)
 }
 

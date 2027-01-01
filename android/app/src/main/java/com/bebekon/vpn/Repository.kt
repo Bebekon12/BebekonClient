@@ -65,7 +65,7 @@ class Repository(private val context: Context) {
         org.json.JSONArray(context.assets.open("presets/services.json").bufferedReader().use { it.readText() }).objects().forEach { list += it.getString("name") to rules(it) }
         return list
     }
-    fun load(source: String, name: String): Subscription {
+    fun load(source: String, name: String, onSkipped: (Int) -> Unit = {}): Subscription {
         val text = source.trim(); var content = text; var title = name.trim(); var info = ""; var interval = 0; var support = ""; var web = ""; var announce = ""
         val remote = if (text.startsWith("tt://", true)) TrustTunnelProfile.link(text).second ?: text else text
         if (remote.startsWith("https://") || remote.startsWith("http://")) {
@@ -77,49 +77,86 @@ class Repository(private val context: Context) {
                 "Basic " + java.util.Base64.getEncoder().encodeToString("$username:$password".toByteArray(Charsets.UTF_8))
             }
             val u = URI(original.scheme + "://" + original.rawAuthority.substringAfterLast('@') + (original.rawPath ?: "") + (original.rawQuery?.let { "?$it" } ?: ""))
-            val connection = directConnection(context, u.toURL())
             val budget = NetworkBudget(20_000)
-            try {
-                connection.connectTimeout = 10_000; connection.readTimeout = 10_000; connection.instanceFollowRedirects = false
-                connection.setRequestProperty("User-Agent", "clash.meta BebekonAndroid/${BuildConfig.VERSION_NAME}")
-                connection.setRequestProperty("Accept", "text/yaml, application/json, text/plain, */*")
-                if (auth != null) connection.setRequestProperty("Authorization", auth)
-                connection.setRequestProperty("x-hwid", digest("bebekon-android:" + Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)))
-                connection.setRequestProperty("x-device-os", "Android"); connection.setRequestProperty("x-ver-os", android.os.Build.VERSION.RELEASE)
-                val status = connection.responseCode
-                require(status != 429) { "Провайдер временно ограничил частоту запросов (HTTP 429). Попробуйте позже" }
-                require(status !in 500..599) { "Сервис подписок временно недоступен (HTTP $status). Повторите попытку позже" }
-                require(status in 200..299) { "Провайдер вернул HTTP $status. Проверьте подписку и лимит устройств" }
-                budget.check()
-                val data = connection.inputStream.use { it.readLimited(4 * 1024 * 1024, budget) }; content = data.toString(Charsets.UTF_8)
-                if (title.isEmpty()) { val h = connection.getHeaderField("profile-title") ?: ""; title = if (h.startsWith("base64:")) runCatching { SubscriptionParser.decode(h.substringAfter(':')) }.getOrDefault("") else h }
-                info = connection.getHeaderField("subscription-userinfo")?.take(512) ?: ""
-                interval = ProviderHeaders.updateInterval(connection.getHeaderField("profile-update-interval"))
-                support = ProviderHeaders.safeLink(connection.getHeaderField("support-url"))
-                web = ProviderHeaders.safeLink(connection.getHeaderField("profile-web-page-url"))
-                announce = ProviderHeaders.text(connection.getHeaderField("announce"), 300)
-            } finally { connection.disconnect() }
+            val device = digest("bebekon-android:" + Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID))
+            val redirects = SubscriptionRedirects(u)
+            var current = u
+            while (true) {
+                val connection = directConnection(context, current.toURL())
+                try {
+                    connection.connectTimeout = budget.timeoutMillis(10_000)
+                    connection.readTimeout = budget.timeoutMillis(10_000)
+                    connection.instanceFollowRedirects = false
+                    connection.setRequestProperty("User-Agent", "clash.meta BebekonAndroid/${BuildConfig.VERSION_NAME}")
+                    connection.setRequestProperty("Accept", "text/yaml, application/json, text/plain, */*")
+                    if (auth != null) connection.setRequestProperty("Authorization", auth)
+                    connection.setRequestProperty("x-hwid", device)
+                    connection.setRequestProperty("x-device-os", "Android"); connection.setRequestProperty("x-ver-os", android.os.Build.VERSION.RELEASE)
+                    val status = connection.responseCode
+                    budget.check()
+                    if (status in SubscriptionRedirects.codes) {
+                        current = redirects.next(current, connection.getHeaderField("Location"))
+                        continue
+                    }
+                    require(status != 429) { "Провайдер временно ограничил частоту запросов (HTTP 429). Попробуйте позже" }
+                    require(status !in 500..599) { "Сервис подписок временно недоступен (HTTP $status). Повторите попытку позже" }
+                    require(status in 200..299) { "Провайдер вернул HTTP $status. Проверьте подписку и лимит устройств" }
+                    connection.readTimeout = budget.timeoutMillis(10_000)
+                    val data = connection.inputStream.use { it.readLimited(4 * 1024 * 1024, budget) }; content = data.toString(Charsets.UTF_8)
+                    if (title.isEmpty()) { val h = connection.getHeaderField("profile-title") ?: ""; title = if (h.startsWith("base64:")) runCatching { SubscriptionParser.decode(h.substringAfter(':')) }.getOrDefault("") else h }
+                    info = connection.getHeaderField("subscription-userinfo")?.take(512) ?: ""
+                    interval = ProviderHeaders.updateInterval(connection.getHeaderField("profile-update-interval"))
+                    support = ProviderHeaders.safeLink(connection.getHeaderField("support-url"))
+                    web = ProviderHeaders.safeLink(connection.getHeaderField("profile-web-page-url"))
+                    announce = ProviderHeaders.text(connection.getHeaderField("announce"), 300)
+                    break
+                } finally { connection.disconnect() }
+            }
             if (title.isEmpty()) title = u.host
         }
-        val nodes = SubscriptionParser.parse(content)
+        val nodes = SubscriptionParser.parse(content, onSkipped)
         if (title.isEmpty()) title = "Моя подписка"
         return Subscription(name = title.take(80), source = text, nodes = nodes, info = info, updateInterval = interval, supportUrl = support, webPageUrl = web, announce = announce)
     }
-    fun add(subscription: Subscription) { update { s ->
-        val old = s.subscriptions.firstOrNull { it.source == subscription.source }
-        val sub = subscription.copy(id = old?.id ?: subscription.id, hidden = old?.hidden ?: subscription.hidden)
-        val subs = s.subscriptions.filterNot { it.id == sub.id } + sub
-        val all = subs.flatMap { it.nodes }
-        val previous = s.selectedNode
-        val selected = when {
-            previous == null && s.selected == null -> all.firstOrNull { it.unsupported.isEmpty() }?.id
-            all.any { it.id == s.selected } -> s.selected
-            previous != null -> all.singleOrNull { it.host == previous.host && it.port == previous.port && it.protocol == previous.protocol && it.transport == previous.transport }?.id
-            else -> null
-        }
-        s.copy(subscriptions = subs, selected = selected)
-    } }
+    fun add(subscription: Subscription) = update { it.withSubscription(subscription) }
+
+    /** Decide and commit under the same lock as deletion and user edits. */
+    @Synchronized fun applyRefresh(expected: Subscription, downloaded: Subscription, partial: Boolean): Pair<SavedState, SavedState>? {
+        val before = mutable.value
+        val next = before.refreshed(expected, downloaded, partial) ?: return null
+        update { next }
+        return before to next
+    }
 }
+
+internal fun SavedState.refreshed(expected: Subscription, downloaded: Subscription, partial: Boolean = false): SavedState? {
+    val current = subscriptions.firstOrNull { it.id == expected.id } ?: return null
+    if (current.source != expected.source || current.updated != expected.updated || current.nodes != expected.nodes) return null
+    val next = withSubscription(downloaded.copy(id = current.id, name = current.name, hidden = current.hidden))
+    // A partial response cannot establish that the provider removed the selected server.
+    if (partial && current.nodes.any { it.id == selected } && next.selectedNode == null)
+        error("Не удалось прочитать выбранный сервер. Сохранена предыдущая версия подписки.")
+    return next
+}
+
+internal fun SavedState.withSubscription(subscription: Subscription): SavedState {
+    val old = subscriptions.firstOrNull { it.source == subscription.source }
+    val sub = subscription.copy(id = old?.id ?: subscription.id, hidden = old?.hidden ?: subscription.hidden)
+    val subs = if (old == null) subscriptions + sub else subscriptions.map { if (it.id == sub.id) sub else it }
+    val all = subs.flatMap { it.nodes }
+    val previous = selectedNode
+    val current = when {
+        previous == null && selected == null -> all.firstOrNull { it.unsupported.isEmpty() }?.id
+        all.any { it.id == selected } -> selected
+        previous != null -> all.singleOrNull { it.host == previous.host && it.port == previous.port &&
+            it.protocol == previous.protocol && it.transport == previous.transport }?.id
+        else -> null
+    }
+    val ids = all.mapTo(hashSetOf()) { it.id }
+    return copy(subscriptions = subs, selected = current, favorites = favorites.intersect(ids),
+        detectedCountries = detectedCountries.filterKeys { it in ids })
+}
+
 fun directConnection(context: Context, url: java.net.URL): HttpURLConnection {
     val network = PhysicalNetwork.current(context)
     return (network?.openConnection(url) ?: url.openConnection(java.net.Proxy.NO_PROXY)) as HttpURLConnection

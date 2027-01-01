@@ -1,6 +1,7 @@
 package com.bebekon.vpn
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import org.snakeyaml.engine.v2.api.Load
 import java.net.IDN
@@ -14,14 +15,14 @@ object SubscriptionParser {
     private val allowed = setOf("type", "server", "server_port", "uuid", "password", "method", "flow", "packet_encoding", "security", "alter_id", "global_padding", "authenticated_length", "tls", "transport", "up_mbps", "down_mbps", "auth_str", "obfs", "server_ports", "hop_interval", "plugin", "plugin_opts", "network")
     fun decode(s: String): String = Base64.getDecoder().decode(s.filterNot(Char::isWhitespace).replace('-', '+').replace('_', '/').let { it.padEnd((it.length + 3) / 4 * 4, '=') }).toString(Charsets.UTF_8)
     private fun unescape(s: String) = URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
-    fun parse(raw: String): List<Node> {
+    fun parse(raw: String, onSkipped: (Int) -> Unit = {}): List<Node> {
         require(raw.length <= 4 * 1024 * 1024) { "Подписка слишком большая" }
         var text = raw.trim().removePrefix("\uFEFF").trim()
         require(!text.startsWith('<')) { "Провайдер вернул веб-страницу. Нужна ссылка на подписку" }
         if (!text.contains("://") && !text.startsWith('{') && !text.startsWith('[') && !Regex("(?m)^\\s*proxies\\s*:").containsMatchIn(text) && !Regex("(?m)^\\s*\\[endpoint\\]\\s*$").containsMatchIn(text)) text = try { decode(text).trim() } catch (_: Exception) { error("Неизвестный формат подписки") }
         val nodes = when {
             Regex("(?m)^\\s*\\[endpoint\\]\\s*$").containsMatchIn(text) -> listOf(TrustTunnelProfile.parseToml(text))
-            text.startsWith('{') || text.startsWith('[') -> parseJson(text)
+            text.startsWith('{') || text.startsWith('[') -> parseJson(text, onSkipped)
             Regex("(?m)^\\s*proxies\\s*:").containsMatchIn(text) -> {
                 ImportSafety.yamlText(text)
                 val root = Load(ImportSafety.yamlSettings).loadFromString(text) as? Map<*, *> ?: error("Повреждённая YAML подписка")
@@ -33,26 +34,75 @@ object SubscriptionParser {
         require(nodes.isNotEmpty() && nodes.size <= 5000) { "Подписка пустая или содержит слишком много серверов" }
         return nodes.distinctBy { it.id }
     }
-    private fun parseJson(text: String): List<Node> {
+    private fun parseJson(text: String, onSkipped: (Int) -> Unit): List<Node> {
         ImportSafety.jsonText(text)
-        if (text.startsWith('[')) return JSONArray(text).objects().flatMap { config(it) }
-        return config(JSONObject(text))
+        val batch = JsonBatch()
+        try {
+            if (text.startsWith('[')) JSONArray(text).objects().forEach { batch.config(it) }
+            else batch.config(JSONObject(text))
+        } catch (_: JSONException) {
+            error("Повреждённая JSON-подписка")
+        }
+        if (batch.nodes.isEmpty() && batch.skipped > 0)
+            error("В подписке Xray нет корректных серверов. Проверьте адрес, порт и данные доступа или запросите список VPN-ссылок у провайдера.")
+        if (batch.skipped > 0) onSkipped(batch.skipped)
+        return batch.nodes
     }
-    private fun config(root: JSONObject): List<Node> = when {
-        root.has("endpoint") || root.has("hostname") && (root.has("addresses") || root.has("address")) -> listOf(TrustTunnelProfile.endpoint(root))
-        root.has("proxies") -> root.getJSONArray("proxies").objects().map(::clash)
-        root.has("outbounds") -> {
-            val profileName = listOf("remarks", "remark", "ps", "name").firstNotNullOfOrNull { root.optString(it).trim().takeIf(String::isNotEmpty) }.orEmpty()
-            val outbounds = root.getJSONArray("outbounds").objects().filter { it.optString("type", it.optString("protocol")) in types }
-            outbounds.map { outbound ->
-                val tag = outbound.optString("tag")
-                val title = if (outbounds.size == 1) profileName.ifBlank { tag } else if (profileName.isBlank()) tag else "$profileName · $tag"
-                if (outbound.has("protocol")) xray(outbound, title) else node(title, outbound)
+
+    private class JsonBatch {
+        val nodes = mutableListOf<Node>()
+        var skipped = 0
+
+        fun config(root: JSONObject) {
+            when {
+                root.has("endpoint") || root.has("hostname") && (root.has("addresses") || root.has("address")) ->
+                    nodes.add(TrustTunnelProfile.endpoint(root))
+                root.has("proxies") -> root.getJSONArray("proxies").objects().mapTo(nodes, ::clash)
+                root.has("outbounds") || root.has("protocol") -> {
+                    val profileName = listOf("remarks", "remark", "ps", "name").firstNotNullOfOrNull {
+                        root.optString(it).trim().takeIf(String::isNotEmpty)
+                    }.orEmpty()
+                    val candidates = if (root.has("outbounds")) root.getJSONArray("outbounds").objects() else listOf(root)
+                    val outbounds = candidates.filter { it.optString("protocol", it.optString("type")).lowercase() in types }
+                    for (outbound in outbounds) {
+                        val tag = outbound.optString("tag")
+                        val title = if (outbounds.size == 1) profileName.ifBlank { tag }
+                            else if (profileName.isBlank()) tag else "$profileName · $tag"
+                        if (outbound.has("protocol")) addXray(outbound, title) else nodes.add(node(title, outbound))
+                    }
+                }
+                root.optString("type") in types -> nodes.add(node(root.optString("name", root.optString("tag")), root))
+                else -> error("Нет поддерживаемых серверов в JSON подписке")
+            }
+            checkSize()
+        }
+
+        private fun checkSize() = require(nodes.size + skipped <= 5000) { "Подписка содержит слишком много серверов" }
+
+        // Xray exports either settings.address/port or a collection of peers and users.
+        // Do not discard other servers when one outbound lacks a usable endpoint.
+        private fun addXray(outbound: JSONObject, title: String) {
+            val settings = outbound.optJSONObject("settings")
+            if (settings == null) { skipped++; return }
+            val peers = settings.optJSONArray("vnext") ?: settings.optJSONArray("servers")
+            val endpoints = peers?.takeIf { it.length() > 0 }
+            for (i in 0 until (endpoints?.length() ?: 1)) {
+                val peer = if (endpoints == null) settings else endpoints.optJSONObject(i)
+                if (peer == null) { skipped++; continue }
+                val users = peer.optJSONArray("users")?.takeIf { it.length() > 0 }
+                for (j in 0 until (users?.length() ?: 1)) {
+                    val user = if (users == null) peer else users.optJSONObject(j)
+                    val parsed = try {
+                        user?.let { xray(outbound, title, peer, it) }
+                    } catch (_: JSONException) { null }
+                    catch (_: IllegalArgumentException) { null }
+                    if (parsed == null) skipped++ else nodes.add(parsed)
+                    checkSize()
+                }
             }
         }
-        root.optString("type") in types -> listOf(node(root.optString("name", root.optString("tag")), root))
-        else -> error("Нет поддерживаемых серверов в JSON подписке")
     }
+
     fun link(input: String): Node {
         val scheme = input.substringBefore("://").lowercase()
         if (scheme == "tt") {
@@ -141,21 +191,38 @@ object SubscriptionParser {
         transport(c, network, opts.optString("path", "/"), opts.optJSONObject("headers")?.optString("Host") ?: opts.optJSONArray("host")?.optString(0) ?: "", opts.optString("grpc-service-name"))
         return node(o.optString("name"), c)
     }
-    private fun xray(o: JSONObject, title: String = o.optString("tag")): Node {
-        val type = o.getString("protocol"); val s = o.getJSONObject("settings")
-        val peer = s.optJSONArray("vnext")?.getJSONObject(0) ?: s.optJSONArray("servers")?.getJSONObject(0) ?: error("Нет адреса сервера")
-        val user = peer.optJSONArray("users")?.getJSONObject(0) ?: peer
-        val c = json("type" to type, "server" to peer.getString("address"), "server_port" to peer.getInt("port"))
+    private fun xray(o: JSONObject, title: String, peer: JSONObject, user: JSONObject): Node {
+        val type = o.getString("protocol").lowercase()
+        require(type in setOf("vless", "vmess", "trojan", "shadowsocks"))
+        val address = peer.opt("address") as? String
+        val port = peer.optString("port").toIntOrNull()
+        require(!address.isNullOrBlank() && port != null && port in 1..65535)
+        val c = json("type" to type, "server" to address, "server_port" to port)
         if (type in listOf("vless", "vmess")) c.put("uuid", user.getString("id"))
         if (type == "vless" && user.optString("flow").isNotEmpty()) c.put("flow", user.getString("flow"))
         if (type == "vmess") { c.put("security", user.optString("security", "auto")); c.put("alter_id", user.optInt("alterId")) }
         if (type in listOf("trojan", "shadowsocks")) c.put("password", user.getString("password"))
         if (type == "shadowsocks") c.put("method", user.getString("method"))
-        val stream = o.optJSONObject("streamSettings") ?: JSONObject(); val security = stream.optString("security", "none")
-        if (security != "none") { val t = stream.optJSONObject("${security}Settings") ?: JSONObject(); val tls = tls(t.optString("serverName"), t.optString("fingerprint")); tls.put("insecure", t.optBoolean("allowInsecure")); if (t.has("alpn")) tls.put("alpn", t.get("alpn")); if (security == "reality") tls.put("reality", json("enabled" to true, "public_key" to t.optString("publicKey"), "short_id" to t.optString("shortId"))); c.put("tls", tls) }
-        val net = stream.optString("network", "tcp"); val t = stream.optJSONObject("${net}Settings") ?: JSONObject()
-        transport(c, net, t.optString("path", "/"), t.optJSONObject("headers")?.optString("Host") ?: "", t.optString("serviceName"))
-        return node(title, c)
+        val stream = o.optJSONObject("streamSettings") ?: JSONObject()
+        val security = stream.optString("security", "none").lowercase()
+        require(security in setOf("none", "tls", "reality"))
+        if (security != "none") {
+            val t = stream.optJSONObject("${security}Settings") ?: JSONObject()
+            val tls = tls(t.optString("serverName"), t.optString("fingerprint"))
+            tls.put("insecure", t.optBoolean("allowInsecure"))
+            if (t.has("alpn")) tls.put("alpn", t.get("alpn"))
+            if (security == "reality") tls.put("reality", json(
+                "enabled" to true, "public_key" to t.optString("publicKey").ifBlank { t.optString("password") },
+                "short_id" to t.optString("shortId")))
+            c.put("tls", tls)
+        }
+        val net = stream.optString("network", "tcp").lowercase()
+        val t = stream.optJSONObject("${net}Settings") ?: JSONObject()
+        transport(c, if (net == "raw") "tcp" else net, t.optString("path", "/"), t.optJSONObject("headers")?.optString("Host") ?: "", t.optString("serviceName"))
+        val result = node(title, c)
+        if (type == "vless" && user.optString("encryption", "none") !in setOf("", "none"))
+            return result.copy(unsupported = "Этот режим шифрования VLESS пока не поддерживается")
+        return result
     }
     private fun node(name: String, source: JSONObject): Node {
         if (source.optString("type") == "trusttunnel") return TrustTunnelProfile.endpoint(source.getJSONObject("trusttunnel").apply { put("name", name) })
@@ -202,7 +269,7 @@ object SubscriptionParser {
     // Uppercase tokens like "DE-1" or "[NL]"; common VPN locations only, so "WS"/"AI"/"TV" in names stay text.
     private val codeToken = Regex("(?<![A-Za-z])(" + (countryWords.map { it.first } + "UK").joinToString("|") + ")(?![A-Za-z])")
     private val countryNames by lazy {
-        java.util.Locale.getISOCountries().flatMap { code -> listOf(java.util.Locale.ENGLISH, java.util.Locale("ru")).map { java.util.Locale("", code).getDisplayCountry(it) to code } }
+        java.util.Locale.getISOCountries().flatMap { code -> listOf(java.util.Locale.ENGLISH, java.util.Locale.forLanguageTag("ru")).map { java.util.Locale.forLanguageTag("und-$code").getDisplayCountry(it) to code } }
             .filter { it.first.length >= 4 }.sortedByDescending { it.first.length }
     }
     fun country(name: String): String {

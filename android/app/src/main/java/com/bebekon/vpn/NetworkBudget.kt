@@ -5,5 +5,11 @@ internal class NetworkBudget(milliseconds: Long, private val clock: () -> Long =
     private val started = clock()
     private val maximum = milliseconds * 1_000_000
     init { require(milliseconds in 1..600_000) }
-    fun check() { require(clock() - started < maximum) { "Превышено время загрузки. Повторите попытку" } }
+    private fun remaining(): Long {
+        val left = maximum - (clock() - started)
+        require(left > 0) { "Превышено время загрузки. Повторите попытку" }
+        return left
+    }
+    fun check() { remaining() }
+    fun timeoutMillis(limit: Int): Int = (remaining() / 1_000_000).coerceIn(1, limit.toLong()).toInt()
 }

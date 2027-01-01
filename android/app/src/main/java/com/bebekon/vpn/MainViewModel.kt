@@ -36,7 +36,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val httpsPingLimit = Semaphore(2)
     private val pingJobs = mutableMapOf<String, Job>()
     init {
-        viewModelScope.launch { saved.collect { origin.enabled(it.preferences.mapLocation) } }
+        viewModelScope.launch {
+            var subscriptions: List<Subscription>? = null
+            saved.collect { state ->
+                origin.enabled(state.preferences.mapLocation)
+                if (state.subscriptions !== subscriptions) {
+                    subscriptions = state.subscriptions
+                    val ids = state.nodes.mapTo(hashSetOf()) { it.id }
+                    pingJobs.keys.filterNot { it in ids }.forEach { pingJobs.remove(it)?.cancel() }
+                    repo.pings.value = repo.pings.value.filterKeys { it in ids }
+                }
+            }
+        }
         viewModelScope.launch { combine(saved, session) { state, current -> state to current }.collect { (state, current) ->
             refreshMapDestination(state, current)
         } }
@@ -51,11 +62,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val ip = if (current.phase == Phase.ON && node?.country.isNullOrBlank() && current.server == node?.name) current.publicIp else ""
         origin.serverIp(node?.id.orEmpty(), ip)
     }
+    private var runningTasks = 0
     fun task(action: suspend () -> Unit) = viewModelScope.launch {
+        runningTasks++
         busy.value = true
-        try { withContext(Dispatchers.IO) { action() } } catch (e: Exception) { message.value = e.message?.takeIf { !it.contains("://") && it.length < 180 && !it.contains("Failed requirement") } ?: "Не удалось выполнить действие. Проверьте параметры" } finally { busy.value = false }
+        try {
+            withContext(Dispatchers.IO) { action() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            message.value = e.message?.takeIf { !it.contains("://") && it.length < 180 && !it.contains("Failed requirement") }
+                ?: "Не удалось выполнить действие. Проверьте параметры"
+        } finally {
+            busy.value = --runningTasks > 0
+        }
     }
-    fun import(source: String, name: String) = task { val subscription = repo.load(source, name); repo.add(subscription); importText.value = ""; message.value = "Добавлено серверов: ${subscription.nodes.size}" }
+    fun import(source: String, name: String) = task {
+        var skipped = 0
+        val subscription = repo.load(source, name) { skipped = it }
+        repo.add(subscription)
+        importText.value = ""
+        message.value = "Добавлено серверов: ${subscription.nodes.size}" +
+            if (skipped > 0) ". Пропущено записей Xray: $skipped" else ""
+    }
     fun saveTrustTunnel(node: Node, previous: Node?) = task {
         TrustTunnelProfile.validate(node)
         repo.update { state ->
@@ -97,7 +126,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 TrustTunnelProfile.validate(node); require(ConnectionSafety.reason(config).isEmpty())
                 if (saved.value.nodes.none { it.id == node.id }) repo.update { it.copy(subscriptions = it.subscriptions + Subscription(name = s.name, source = "manual:" + java.util.UUID.randomUUID(), nodes = listOf(node), hidden = s.hidden), selected = it.selected ?: node.id) }
             } else repo.add(repo.load(s.source, s.name).copy(hidden = s.hidden))
-        }.onSuccess { added++ }.onFailure { failed++ }
+        }.onSuccess { added++ }.onFailure { if (it is CancellationException) throw it; failed++ }
         var rules = 0
         repo.update { state ->
             val signatures = state.rules.map { "${it.kind}|${it.vpn}|${it.values.joinToString()}" }.toSet()
@@ -121,12 +150,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun preferences(value: Preferences) = task {
         require(value.mtu in 1280..1500)
         val old = saved.value.preferences; repo.update { it.copy(preferences = value) }
-        if (old.ping != value.ping || old.pingTarget != value.pingTarget) withContext(Dispatchers.Main) { pingJobs.values.forEach { it.cancel() }; pingJobs.clear(); repo.pings.value = emptyMap() }
+        if (old.ping != value.ping || old.pingTarget != value.pingTarget) withContext(Dispatchers.Main) { cancelPings(); repo.pings.value = emptyMap() }
         if (old.routing != value.routing || old.sitesInAllApps != value.sitesInAllApps || old.allowLan != value.allowLan || old.dnsResolver != value.dnsResolver || old.mtu != value.mtu || old.routingDiagnostics != value.routingDiagnostics || old.ipv6 != value.ipv6 || old.autoServer != value.autoServer || old.tlsFragment != value.tlsFragment) VpnController.reload(getApplication())
         if (value.autoServer && !old.autoServer && CoreConfig.autoNodes(saved.value).size < 2) message.value = "Для автовыбора нужно минимум два сервера (TrustTunnel не участвует)"
     }
     fun refreshAll() { saved.value.subscriptions.filter { remoteSubscription(it.source) }.forEach(::refresh) }
-    override fun onCleared() { origin.close(); super.onCleared() }
+    override fun onCleared() { cancelPings(); origin.close(); super.onCleared() }
     fun saveAppRules(apps: List<InstalledApp>, actions: Map<String, Boolean>) = task {
         require(actions.size <= 256)
         repo.update { state ->
@@ -149,7 +178,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val method = preferences.ping
         val target = preferences.pingTarget
         repo.pings.value = repo.pings.value + (node.id to (repo.pings.value[node.id] ?: PingResult(method = method)).copy(running = true, queued = true))
-        pingJobs[node.id] = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                checkPing(node, preferences, method, target)
+            } finally {
+                if (pingJobs[node.id] === coroutineContext[Job]) pingJobs.remove(node.id)
+            }
+        }
+        pingJobs[node.id] = job
+        job.start()
+    }
+    fun cancelPings() {
+        val jobs = pingJobs.values.toList()
+        pingJobs.clear()
+        jobs.forEach { it.cancel() }
+        repo.pings.value = repo.pings.value.mapValues { (_, ping) -> ping.copy(running = false, queued = false) }
+    }
+    private suspend fun checkPing(node: Node, preferences: Preferences, method: PingMethod, target: PingTarget) {
             val limit = if (method == PingMethod.TCP) tcpPingLimit else httpsPingLimit
             limit.withPermit {
                 repo.pings.value = repo.pings.value + (node.id to (repo.pings.value[node.id] ?: PingResult(method = method)).copy(running = true, queued = false))
@@ -158,10 +203,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         NativeCore.bounded(8000) { NativeCore.setup(getApplication()); val platform = AndroidPlatform(getApplication()); try { io.nekohasekai.libbox.Libbox.bebekonTCPProbe(node.host, node.port, platform) } finally { platform.close() } }
                     } else NativeCore.checkEndpoint(getApplication(), probeState(node, preferences), if (method == PingMethod.HTTPS_HEAD) "HEAD" else "GET")
                 } }
+                currentCoroutineContext().ensureActive()
+                val state = saved.value
+                if (state.preferences.ping != method || state.preferences.pingTarget != target ||
+                    state.subscriptions.none { sub -> sub.nodes.any { it.id == node.id && it.outbound == node.outbound } }) {
+                    repo.pings.value = repo.pings.value - node.id
+                    return@withPermit
+                }
                 repo.pings.value = repo.pings.value + (node.id to result.fold({ PingResult(millis = it.coerceAtLeast(1), method = method, target = target) }, { PingResult(failed = true, method = method, target = target, failureLabel = probeFailureLabel(it)) }))
                 if (result.isSuccess) detectCountry(node)
             }
-        }
     }
     fun pingAll() { saved.value.visibleNodes.forEach(::ping) }
     private val countryLimit = Semaphore(2)
@@ -169,7 +220,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val exitGeo = GeoLookup()
     private suspend fun rememberCountries(found: Map<String, String>) {
         if (found.all { (id, code) -> saved.value.detectedCountries[id] == code }) return
-        withContext(Dispatchers.IO) { runCatching { repo.update { s -> s.copy(detectedCountries = s.detectedCountries.filterKeys { id -> s.nodes.any { it.id == id } } + found.filterKeys { id -> s.nodes.any { it.id == id } }) } } }
+        withContext(Dispatchers.IO) {
+            runCatching {
+                repo.update { s ->
+                    val ids = s.nodes.mapTo(hashSetOf()) { it.id }
+                    s.copy(detectedCountries = (s.detectedCountries + found).filterKeys { it in ids })
+                }
+            }
+        }
     }
     /** Asks a location service through the server itself, so it sees the VPN exit rather than the user's IP. */
     private fun detectCountry(node: Node) {

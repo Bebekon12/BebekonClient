@@ -84,15 +84,17 @@ fun appTunnelPolicy(state: SavedState): AppTunnelPolicy {
 data class SavedState(val subscriptions: List<Subscription> = emptyList(), val selected: String? = null, val favorites: Set<String> = emptySet(), val rules: List<Rule> = emptyList(), val preferences: Preferences = Preferences(), val detectedCountries: Map<String, String> = emptyMap()) {
     val nodes get() = subscriptions.flatMap { it.nodes }.distinctBy { it.id }
     val visibleNodes get() = subscriptions.filterNot { it.hidden }.flatMap { it.nodes }.distinctBy { it.id }
-    val selectedNode get() = nodes.firstOrNull { it.id == selected }
+    val selectedNode get() = selected?.let { id ->
+        subscriptions.firstNotNullOfOrNull { sub -> sub.nodes.firstOrNull { it.id == id } }
+    }
     fun toJson() = json("version" to 1, "subscriptions" to array(subscriptions.map(Subscription::toJson)), "selected" to selected, "favorites" to array(favorites), "rules" to array(rules.map(Rule::toJson)), "preferences" to preferences.toJson(), "detectedCountries" to JSONObject(detectedCountries))
     companion object { fun fromJson(o: JSONObject): SavedState { require(o.optInt("version") == 1) { "Неизвестная версия настроек" }; return SavedState(o.getJSONArray("subscriptions").objects().map(Subscription::fromJson), if (o.isNull("selected")) null else o.optString("selected").takeIf { it.isNotEmpty() }, o.getJSONArray("favorites").strings().toSet(), o.getJSONArray("rules").objects().map(Rule::fromJson), Preferences.fromJson(o.getJSONObject("preferences")),
             o.optJSONObject("detectedCountries")?.let { c -> c.keys().asSequence().associateWith { c.optString(it) }.filterValues { it.matches(Regex("[A-Z]{2}")) } }.orEmpty()) } }
 }
 enum class Phase { OFF, STARTING, ON, RECONNECTING, STOPPING, ERROR }
 data class Session(val phase: Phase = Phase.OFF, val server: String = "", val message: String = "", val started: Long = 0, val down: Long = 0, val up: Long = 0, val totalDown: Long = 0, val totalUp: Long = 0, val publicIp: String = "", val autoServer: String = "") {
-    val active get() = phase in listOf(Phase.STARTING, Phase.ON, Phase.RECONNECTING)
-    val busy get() = phase in listOf(Phase.STARTING, Phase.STOPPING, Phase.RECONNECTING)
+    val active get() = phase == Phase.STARTING || phase == Phase.ON || phase == Phase.RECONNECTING
+    val busy get() = phase == Phase.STARTING || phase == Phase.STOPPING || phase == Phase.RECONNECTING
 }
 enum class PingQuality { GOOD, FAIR, POOR, UNKNOWN }
 fun nodesByPing(nodes: List<Node>, pings: Map<String, PingResult>): List<Node> = nodes.sortedWith(compareBy<Node> {

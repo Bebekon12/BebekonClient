@@ -39,6 +39,8 @@ private val SignalRed = Color(0xFFFF687A)
     val resolvedCountries by model.countries.collectAsState()
     val history by VpnController.trafficHistory.collectAsState()
     val pings by model.repo.pings.collectAsState()
+    val visible = remember(saved.subscriptions) { saved.visibleNodes }
+    val sortedServers = remember(visible, pings) { nodesByPing(visible, pings) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(session.active, session.started) { while (session.active) { now = System.currentTimeMillis(); delay(1000) } }
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -115,7 +117,7 @@ private val SignalRed = Color(0xFFFF687A)
                     }
                     item { Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text("Все серверы", fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)); if (saved.visibleNodes.size >= 2) AutoChip(saved, model); TextButton({ model.pingAll() }) { Icon(Icons.Outlined.Speed, null, Modifier.size(17.dp)); Text("Пинг", Modifier.padding(start = 5.dp)) } } }
                     if (saved.nodes.isEmpty()) item { Button(subscriptions, Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) { Text("Добавить подписку") } }
-                    items(nodesByPing(saved.visibleNodes, pings), key = { "home-" + it.id }) { server -> ServerRow(server, server.id == saved.selected, server.id in saved.favorites, pings[server.id] ?: PingResult(), { model.select(server) }, { model.favorite(server) }, { model.ping(server) }, server.displayCountry(resolvedCountries)) }
+                    items(sortedServers, key = { "home-" + it.id }) { server -> ServerRow(server, server.id == saved.selected, server.id in saved.favorites, pings[server.id] ?: PingResult(), { model.select(server) }, { model.favorite(server) }, { model.ping(server) }, server.displayCountry(resolvedCountries)) }
                 }
             }) { contentPadding ->
             Box(Modifier.fillMaxSize().padding(contentPadding).clip(RoundedCornerShape(0.dp))) {
@@ -123,7 +125,7 @@ private val SignalRed = Color(0xFFFF687A)
                 WorldMap(country, saved.preferences.animations, session.active, origin, destination, markerContent = {
                     if (node != null) Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.background.copy(alpha = .94f), border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = .7f))) {
                         Row(Modifier.padding(horizontal = 10.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (node.country.isBlank() && country.isNotBlank()) Locale("", country).getDisplayCountry(Locale("ru")) else displayName(node.name), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).padding(end = 6.dp))
+                            Text(if (node.country.isBlank() && country.isNotBlank()) Locale.forLanguageTag("und-$country").getDisplayCountry(Locale.forLanguageTag("ru")) else displayName(node.name), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).padding(end = 6.dp))
                             PingText(pings[node.id] ?: PingResult(), { model.ping(node) })
                         }
                     }

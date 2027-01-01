@@ -26,6 +26,7 @@ object AutoRefresh {
         if (!running.compareAndSet(false, true)) return
         try {
             val repo = context.repo; val now = System.currentTimeMillis()
+            attempts.keys.retainAll(repo.state.value.subscriptions.map { it.id }.toSet())
             for (sub in repo.state.value.subscriptions.filter { due(it, now, attempts[it.id] ?: 0) }) {
                 attempts[sub.id] = now
                 runCatching { refresh(context, sub) }
@@ -38,11 +39,13 @@ object AutoRefresh {
     /** Re-downloads one subscription, keeping its id, name and visibility, and applies the result to an active VPN. */
     fun refresh(context: Context, sub: Subscription): Boolean {
         val repo = context.repo
-        val before = repo.state.value.selectedNode; val pool = CoreConfig.autoKey(repo.state.value)
-        repo.add(repo.load(sub.source, sub.name).copy(id = sub.id))
-        val after = repo.state.value.selectedNode
-        val removed = before != null && after == null
-        if (removed) VpnController.stop(context) else if (before?.outbound != after?.outbound || pool != CoreConfig.autoKey(repo.state.value)) VpnController.reload(context)
+        var skipped = 0
+        val downloaded = repo.load(sub.source, sub.name) { skipped = it }
+        val (before, after) = repo.applyRefresh(sub, downloaded, partial = skipped > 0) ?: return false
+        val removed = before.selectedNode != null && after.selectedNode == null
+        if (removed && repo.state.value.selectedNode == null) VpnController.stop(context)
+        else if (before.selectedNode?.outbound != after.selectedNode?.outbound ||
+            CoreConfig.autoKey(before) != CoreConfig.autoKey(after)) VpnController.reload(context)
         return removed
     }
 }
